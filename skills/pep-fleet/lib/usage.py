@@ -275,6 +275,9 @@ def report(issue: int, claimed_at: str) -> str:
         until = window["until"]
         if window.get("reported_until") == until:
             return f"reported already, up to {until}"
+        if parse_time(until) > time.time():
+            # A renewal since the start chose the window: a report now would mark a span not yet over as reported.
+            return f"not reported yet: the claim was renewed, and its window runs until {until}"
         body = {"claimed_at": claimed_at, **tally(window.get("worktree"), parse_time(claimed_at), parse_time(until))}
         try:
             pepfleet.request("POST", f"/v1/donor/claims/{issue}/usage", body=json.dumps(body).encode(),

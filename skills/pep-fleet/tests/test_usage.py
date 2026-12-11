@@ -388,6 +388,17 @@ class NextStartTest(UsageCase):
             self.assertLess(time.time(), deadline, process.log())
             time.sleep(0.05)
 
+    def test_a_claim_renewed_after_the_start_chose_it_is_not_reported_while_it_runs(self):
+        self.hold_claim(until=self.claimed + 1800)
+        self.session(self.worktree).reply(60, usage=tokens(1)).save()
+        [due] = usage.pending()
+        renewed = time.time() + 4 * 3600
+        usage.keep(7, self.claimed_at, renewed, str(self.worktree))  # the hook's renewal, before the report reads
+        line = usage.report(due["issue"], due["claimed_at"])
+        self.assertEqual(line, f"not reported yet: the claim was renewed, and its window runs until {stamp(renewed)}")
+        self.assertEqual(self.sent(), [])
+        self.assertIsNone(self.window()["reported_until"])
+
     def test_a_live_claim_is_not_reported_at_a_start(self):
         self.hold_claim()
         self.assertEqual(usage.report_ended(), [])
