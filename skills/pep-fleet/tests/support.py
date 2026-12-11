@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -180,13 +182,31 @@ class Sandbox:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
+def json_or_none(raw: bytes):
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def rfc3339(seconds: float) -> str:
     moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
 
 
+def session_of(n: int) -> str:
+    """The claim session the fake broker names for issue n, a UUID as the broker's."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"donor-dev/{REPOSITORY}#{n}"))
+
+
 class FakeBroker:
-    """The broker's donor routes and GitHub's issue route, on 127.0.0.1. Pushes land in the sandbox's GitHub."""
+    """The broker's donor routes and GitHub's issue route, on 127.0.0.1. Pushes land in the sandbox's GitHub.
+
+    bases names an issue's base branch, main otherwise; legacy answers a claim as a broker before the session, base
+    branch and result fields did. max_bundle refuses a larger push as lend-broker does, with its answer and then a
+    reset connection; drop_push closes a push's connection without an answer."""
+
+    RELEASED = "released #{n}: a fleet host takes the task over from its checkpoint"
 
     def __init__(self, box: Sandbox):
         self.box = box
@@ -194,11 +214,15 @@ class FakeBroker:
         self.whoami = {"login": LOGIN, "handle": "dev", "host": "donor-dev", "kind": "lender",
                        "named_kind": "team developer"}
         self.next = {"issue": 42, "title": "Make the thing work", "url": "https://example.com/issues/42",
-                     "kind": "lender"}
+                     "kind": "lender", "base_branch": "main"}
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
+        self.bases = {}
+        self.legacy = False
         self.claims = set()
         self.refuse = {}
         self.pushes = []
+        self.max_bundle = None
+        self.drop_push = False
         self.minted = 0
         self.lock = threading.Lock()
         broker = self
@@ -238,18 +262,43 @@ class FakeBroker:
         parsed = urllib.parse.urlsplit(handler.path)
         query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         length = int(handler.headers.get("Content-Length") or 0)
+        pushing = (method, parsed.path) == ("POST", "/v1/donor/push")
+        if pushing and (self.drop_push or (self.max_bundle is not None and length > self.max_bundle)):
+            self.cut(handler, method, parsed.path, query, length)
+            return
         body = handler.rfile.read(length) if length else b""
         entry = {"method": method, "path": parsed.path, "query": query, "length": len(body),
-                 "authorization": handler.headers.get("Authorization")}
+                 "authorization": handler.headers.get("Authorization"),
+                 "json": None if pushing else json_or_none(body)}
         with self.lock:
             self.requests.append(entry)
         status, answer = self.route(method, parsed.path, query, body)
+        self.answer(handler, status, answer)
+
+    @staticmethod
+    def answer(handler, status: int, answer: dict, close: bool = False) -> None:
         data = json.dumps(answer).encode()
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
+        if close:
+            handler.send_header("Connection", "close")
         handler.end_headers()
         handler.wfile.write(data)
+
+    def cut(self, handler, method: str, path: str, query: dict, length: int) -> None:
+        """A push read in part: refused as Go's http.MaxBytesReader and closeWriteAndWait do, or dropped."""
+        handler.rfile.read(min(length, 64 * 1024))
+        with self.lock:
+            self.requests.append({"method": method, "path": path, "query": query, "length": length, "json": None,
+                                  "authorization": handler.headers.get("Authorization")})
+        handler.close_connection = True
+        if self.drop_push:
+            return  # the close with the body unread resets the connection
+        self.answer(handler, 413, {"error": f"the bundle is larger than {self.max_bundle >> 20} MiB"}, close=True)
+        handler.wfile.flush()
+        handler.connection.shutdown(socket.SHUT_WR)
+        time.sleep(0.5)
 
     def route(self, method: str, path: str, query: dict, body: bytes):
         if (method, path) in self.refuse:
@@ -266,14 +315,19 @@ class FakeBroker:
             return 200, {**self.next, **({"feature": int(query["feature"])} if "feature" in query else {})}
         if parts[:3] == ["v1", "donor", "claims"] and len(parts) == 4 and parts[3].isdigit():
             n = int(parts[3])
+            fields = {"session": session_of(n), "base_branch": self.bases.get(n, "main")}
             if method == "POST":
+                result = "renewed" if n in self.claims else "created"
                 self.claims.add(n)
-                return 201, {"issue": n, "holder": "claude/donor-dev", "message": f"claimed #{n}"}
+                answer = {"issue": n, "holder": "claude/donor-dev", "message": f"claimed #{n}",
+                          "claimed_at": rfc3339(0)}
+                return 201, answer if self.legacy else {**answer, **fields, "result": result}
             if n not in self.claims:
                 return 403, {"error": f"#{n} is not your claim"}
             if method == "DELETE":
                 self.claims.discard(n)
-            return 200, {"issue": n}
+                return 200, {"issue": n, "message": self.RELEASED.format(n=n)}
+            return 200, {"issue": n, "holder": "claude/donor-dev", **fields}
         if method == "POST" and path == "/v1/donor/token":
             kind, issue = query.get("kind"), query.get("issue")
             if kind != "github":
