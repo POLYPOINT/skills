@@ -159,6 +159,22 @@ class TakeTaskTest(FleetCase):
         self.assertIn("from origin/feature/planblatt", text)
         self.assertEqual(pepfleet.read_claim(7)["base_branch"], "feature/planblatt")
 
+    def test_a_checkout_cloned_over_ssh_takes_from_its_origin_and_keeps_its_credentials(self):
+        ssh = "git@github.com:acme/vinculum.git"
+        self.box.git("remote", "set-url", "origin", ssh, cwd=self.box.checkout)
+        # git reaches the fake GitHub for the SSH URL, as the developer's key reaches github.com.
+        self.box.git("config", f"url.file://{self.box.github}.insteadOf", ssh, cwd=self.box.checkout)
+        base = self.base_branch("feature/planblatt")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), base)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
+        self.assertTrue(text.endswith(f"Your claim session id is {session_of(7)}."), text)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.url", cwd=self.box.checkout), ssh)
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get-regexp", r"^credential\.|^lfs\.", cwd=self.box.checkout)
+
     def test_a_branch_the_base_branch_holds_is_merged_work_not_an_earlier_attempt(self):
         merged = self.box.github_branch("7-merged-attempt", {"work.txt": "merged\n"})
         self.broker.bases[7] = "feature/planblatt"
