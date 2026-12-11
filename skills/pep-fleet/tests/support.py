@@ -195,9 +195,9 @@ def session_of(n: int) -> str:
 class FakeBroker:
     """The broker's donor routes and GitHub's issue route, on 127.0.0.1. Pushes land in the sandbox's GitHub.
 
-    bases names an issue's base branch, main otherwise; legacy answers a claim as a broker before the session, base
-    branch and result fields did. max_bundle refuses a larger push as lend-broker does, with its answer and then a
-    reset connection; drop_push closes a push's connection without an answer."""
+    bases names an issue's base branch, main otherwise; omit names the fields a claim answer leaves out, as an older
+    broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
+    connection; drop_push closes a push's connection without an answer."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
 
@@ -210,7 +210,7 @@ class FakeBroker:
                      "kind": "lender", "base_branch": "main"}
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
         self.bases = {}
-        self.legacy = False
+        self.omit = set()
         self.claims = set()
         self.refuse = {}
         self.pushes = []
@@ -308,8 +308,8 @@ class FakeBroker:
                 result = "renewed" if n in self.claims else "created"
                 self.claims.add(n)
                 answer = {"issue": n, "holder": "claude/donor-dev", "message": f"claimed #{n}",
-                          "claimed_at": rfc3339(0)}
-                return 201, answer if self.legacy else {**answer, **fields, "result": result}
+                          "claimed_at": rfc3339(0), **fields, "result": result}
+                return 201, {key: value for key, value in answer.items() if key not in self.omit}
             if n not in self.claims:
                 return 403, {"error": f"#{n} is not your claim"}
             if method == "DELETE":

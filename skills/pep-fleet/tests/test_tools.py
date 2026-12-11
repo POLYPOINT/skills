@@ -198,7 +198,7 @@ class TakeTaskTest(FleetCase):
         self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
 
     def test_a_broker_without_a_session_is_too_old_and_the_claim_is_released(self):
-        self.broker.legacy = True
+        self.broker.omit = {"session", "base_branch", "result"}
         text, failed = self.take(issue=7)
         self.assertTrue(failed)
         self.assertIn("names no claim session", text)
@@ -208,13 +208,7 @@ class TakeTaskTest(FleetCase):
         self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
 
     def test_a_broker_without_a_base_branch_starts_from_main(self):
-        real = self.broker.route
-
-        def route(method, path, query, body):
-            status, answer = real(method, path, query, body)
-            return status, {key: value for key, value in answer.items() if key != "base_branch"}
-
-        self.broker.route = route
+        self.broker.omit = {"base_branch"}
         text, failed = self.take(issue=7)
         self.assertFalse(failed, text)
         self.assertIn("from origin/main", text)
