@@ -13,7 +13,7 @@ class RemoteHelperTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("docker")
+        self.box.fake("docker", "mise")
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertFalse(failed, text)
         record = pepfleet.read_claim(7)

@@ -2,6 +2,7 @@
 
 import collections
 import os
+import shutil
 import socket
 import stat
 import time
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, FleetCase, pepfleet, server, tools
+from tests.support import LOGIN, PINS, FleetCase, pepfleet, server, tools
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -20,9 +21,11 @@ class HealthTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("tailscale", "docker", "claude", "codex")
+        self.box.fake("tailscale", "docker", "claude", "codex", "mise")
         self.box.tailscale()
         self.box.docker_up()
+        for tool, version in PINS.items():
+            self.box.mise_installed(tool, version)
         patcher = mock.patch.object(tools.shutil, "disk_usage", return_value=PLENTY)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -36,11 +39,13 @@ class HealthTest(FleetCase):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
         self.assertEqual([line.split(":")[0] for line in lines],
-                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS docker", "PASS disk",
-                          "PASS checkout", "PASS token", "capabilities"])
+                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker",
+                          "PASS disk", "PASS checkout", "PASS token", "capabilities"])
         self.assertIn(f"logged in as {LOGIN}", checks["PASS tailnet"])
         self.assertIn(f"{self.broker.url} knows you as {LOGIN}, a lender", checks["PASS broker"])
         self.assertIn("claude 2.1.334, codex 0.130.0 as pinned", checks["PASS versions"])
+        self.assertEqual(checks["PASS toolchain"], "PASS toolchain: bun 1.4.0, java temurin-25.0.4.1+1.0.LTS, "
+                                                   "mvnd 1.0.6, node 26.8.1 as the checkout pins")
         self.assertIn("200.0 GB free of 500.0 GB (40%)", checks["PASS disk"])
         self.assertIn("clean main at", checks["PASS checkout"])
         self.assertIn("a read token for acme/vinculum mints", checks["PASS token"])
@@ -73,6 +78,46 @@ class HealthTest(FleetCase):
         checks, _, _ = self.health()
         self.assertIn("claude 2.1.400 (pinned 2.1.334)", checks["FAIL versions"])
 
+    def test_the_toolchain_runs_mise_in_the_checkout(self):
+        self.health()
+        mise = [call for call in self.box.calls() if call[0] == "mise"]
+        self.assertEqual(mise, [["mise", "ls", "--current", "--json", str(self.box.checkout), None]])
+
+    def test_a_tool_off_the_checkouts_pin_fails_naming_each(self):
+        shutil.rmtree(self.box.root / "mise-installs" / "node")
+        self.box.mise_installed("node", "26.8.0")
+        shutil.rmtree(self.box.root / "mise-installs" / "java")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: java temurin-25.0.4.1+1.0.LTS not installed: run "
+                                                   "fleet_setup; node 26.8.1 not installed: run fleet_setup")
+
+    def test_a_pinned_tool_mise_does_not_activate_fails(self):
+        (self.box.root / "mise-inactive").write_text("mvnd\n")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], f"FAIL toolchain: mvnd 1.0.6 installed but not active in "
+                                                   f"{self.box.checkout}")
+
+    def test_a_checkout_without_pins_fails_and_says_to_pull_main(self):
+        self.box.git("rm", "-q", ".tool-versions", cwd=self.box.checkout)
+        self.box.git("commit", "-q", "-m", "no pins", cwd=self.box.checkout)
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], f"FAIL toolchain: {self.box.checkout} pins no tool for mise: pull "
+                                                   "main there, then run fleet_setup")
+
+    def test_without_mise_the_toolchain_fails(self):
+        os.unlink(self.box.fakes / "mise")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: mise is not installed: run fleet_setup")
+
+    def test_a_mise_that_fails_gives_its_error_line(self):
+        (self.box.root / "mise-fails").touch()
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: mise ls --current exited 1: Failed to install "
+                                                   "core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 "
+                                                   "Not Found)")
+
     def test_without_docker_the_line_fails_and_no_capability_is_offered(self):
         os.unlink(self.box.root / "docker-up")
         checks, _, failed = self.health()
@@ -97,7 +142,7 @@ class TakeTaskTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("docker")
+        self.box.fake("docker", "mise")
         self.box.docker_up()
 
     def take(self, **arguments):
@@ -130,8 +175,36 @@ class TakeTaskTest(FleetCase):
                          {"issue": 7, "branch": branch, "worktree": str(worktree), "key": str(key),
                           "holder": "claude/donor-dev"})
         self.assertGreater(pepfleet.renew_file(7).stat().st_mtime, time.time() + pepfleet.RENEW_EVERY - 60)
-        self.assertIn(f"worktree: {worktree} on {branch}, from origin/main", text)
+        self.assertIn(f"worktree: {worktree} on {branch}, from origin/main\ntoolchain: mise install done in the "
+                      "worktree\n", text)
         self.assertTrue(text.endswith("Run task #7 per the `task` skill"))
+
+    def test_the_worktree_gets_its_toolchain_installed(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = pepfleet.read_claim(7)["worktree"]
+        self.assertEqual([call for call in self.box.calls() if call[0] == "mise"],
+                         [["mise", "install", worktree, "1"]])
+        self.assertTrue((self.box.root / "mise-installs" / "java" / PINS["java"]).is_dir())
+
+    def test_a_failed_toolchain_install_releases_the_claim_with_mises_message(self):
+        (self.box.root / "mise-fails").touch()
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text, f"claimed #7, then failed: no toolchain in {worktree}: mise install exited 1: Failed "
+                               "to install core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 Not "
+                               f"Found). released the claim again. The worktree {worktree} stays.")
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_without_mise_no_task_is_claimed(self):
+        os.unlink(self.box.fakes / "mise")
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertEqual(text, "mise is not installed, and the task's worktree needs its toolchain: run fleet_setup "
+                               "first")
+        self.assertEqual(self.broker.requests, [])
 
     def test_no_argument_takes_the_next_task_with_the_machines_capabilities(self):
         text, failed = self.take()
@@ -229,7 +302,7 @@ class StatusReleaseTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("docker")
+        self.box.fake("docker", "mise")
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertFalse(failed, text)
         self.record = pepfleet.read_claim(7)

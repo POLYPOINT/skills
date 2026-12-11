@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "lib"
 BIN = ROOT / "bin"
 HOOK = ROOT / "hooks" / "claim-renew.py"
+TOOLCHAIN_HOOK = ROOT / "hooks" / "toolchain-env.py"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
@@ -38,6 +39,8 @@ REPOSITORY = "acme/vinculum"
 LOGIN = "dev@example.com"
 CLAUDE = "2.1.334"
 CODEX = "0.130.0"
+# The toolchain the seeded main pins in .tool-versions.
+PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "bun": "1.4.0"}
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -83,6 +86,52 @@ elif name == "colima":
 elif name in ("claude", "codex"):
     with open(os.path.join(ROOT, "versions", name)) as version:
         print(version.read().strip())
+elif name == "mise":
+    # Pins from the nearest .tool-versions; an install is a directory mise-installs/<tool>/<version>/bin.
+    if os.path.exists(os.path.join(ROOT, "mise-fails")):
+        sys.exit("mise ERROR Failed to install core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 "
+                 "Not Found)\nmise ERROR Version: 2026.12.6 macos-arm64 (2026-12-09)\nmise ERROR Run with --verbose "
+                 "or MISE_VERBOSE=1 for more information")
+    source, here, pins = None, os.getcwd(), []
+    while source is None and here != os.path.dirname(here):
+        if os.path.isfile(os.path.join(here, ".tool-versions")):
+            source = os.path.join(here, ".tool-versions")
+            with open(source) as pinned:
+                pins = sorted(line.split() for line in pinned if len(line.split()) == 2)
+        here = os.path.dirname(here)
+    home = lambda tool, version: os.path.join(ROOT, "mise-installs", tool, version)  # noqa: E731
+    has = lambda tool, version: os.path.isdir(home(tool, version))  # noqa: E731
+    try:
+        with open(os.path.join(ROOT, "mise-inactive")) as inactive:
+            inactive = inactive.read().split()
+    except FileNotFoundError:
+        inactive = []
+    if args == ["install"]:
+        for tool, version in pins:
+            os.makedirs(os.path.join(home(tool, version), "bin"), exist_ok=True)
+    elif args[:1] == ["ls"]:
+        rows = {tool: [{"version": version, "requested_version": version, "install_path": home(tool, version),
+                        "source": {"type": ".tool-versions", "path": source},
+                        "installed": has(tool, version), "active": has(tool, version) and tool not in inactive}]
+                for tool, version in pins}
+        rows["npm:prettier"] = [{"version": "3.9.6", "requested_version": "3.9.6",
+                                 "install_path": home("npm-prettier", "3.9.6"),
+                                 "source": {"type": "mise.toml",
+                                            "path": os.path.join(os.environ["HOME"], ".config", "mise", "config.toml")},
+                                 "installed": True, "active": True}]
+        print(json.dumps(rows))
+    elif args == ["bin-paths"]:
+        print("\n".join(os.path.join(home(tool, version), "bin") for tool, version in pins if has(tool, version)))
+    elif args == ["env", "--json"]:
+        bins = [os.path.join(home(tool, version), "bin") for tool, version in pins if has(tool, version)]
+        env = {"PATH": os.pathsep.join([*bins, os.environ.get("PATH", "")])}
+        env.update({"JAVA_HOME": home(tool, version) for tool, version in pins if tool == "java" and has(tool, version)})
+        try:
+            with open(os.path.join(ROOT, "mise-env.json")) as more:
+                env.update(json.load(more))
+        except FileNotFoundError:
+            pass
+        print(json.dumps(env))
 '''
 
 
@@ -123,8 +172,14 @@ class Sandbox:
     def fake(self, *names: str, directory: Path | None = None) -> None:
         for name in names:
             path = (directory or self.fakes) / name
-            path.write_text(FAKE.format(python=sys.executable, root=str(self.root)))
+            path.write_text(FAKE.replace("{python}", sys.executable).replace("{root!r}", repr(str(self.root))))
             path.chmod(0o755)
+
+    def mise_installed(self, tool: str, version: str) -> Path:
+        """A tool installed where the fake mise looks; its install directory."""
+        path = self.root / "mise-installs" / tool / version
+        (path / "bin").mkdir(parents=True, exist_ok=True)
+        return path
 
     def calls(self) -> list:
         try:
@@ -156,6 +211,7 @@ class Sandbox:
         (seed / "_fleet" / "versions.json").write_text(json.dumps(
             {"claude": {"version": CLAUDE}, "codex": {"version": CODEX}, "t3": {"version": "0.1.9"}}))
         (seed / "README.md").write_text("vinculum\n")
+        (seed / ".tool-versions").write_text("".join(f"{tool} {version}\n" for tool, version in PINS.items()))
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", "seed", cwd=seed)
         self.github.parent.mkdir(parents=True)

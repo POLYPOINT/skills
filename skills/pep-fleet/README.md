@@ -15,15 +15,15 @@ Restart Claude Code, then ask it to run `fleet_setup`.
 
 ## Tools
 
-| Tool              | What it does                                                                                                                                                                                                                          |
-| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing. One line per step: present, installed or failed. |
-| `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers.                       |
-| `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature, and makes its worktree beside the checkout.                                       |
-| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                             |
-| `fleet_release`   | Releases a claim and deletes its SSH key pair. The worktree stays.                                                                                                                                                                    |
+| Tool              | What it does                                                                                                                                                                                                                                                                                              |
+| :---------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing, then runs `mise install` in the checkout for the toolchain it pins. One line per step: present, installed or failed. |
+| `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, the toolchain the checkout pins for mise (each tool installed and active at its version), `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers. |
+| `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature, makes its worktree beside the checkout and runs `mise install` there.                                                                                 |
+| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                                                                                                 |
+| `fleet_release`   | Releases a claim and deletes its SSH key pair. The worktree stays.                                                                                                                                                                                                                                        |
 
-A PostToolUse hook renews the lease of the claim whose worktree the session works in.
+A SessionStart hook puts the toolchain mise resolves on the session's `PATH`, with `JAVA_HOME` and the other variables of `mise env`, when the session starts in the checkout or in a claim's worktree, and leaves every other directory alone. A PostToolUse hook renews the lease of the claim whose worktree the session works in.
 
 ## Tokens and git
 

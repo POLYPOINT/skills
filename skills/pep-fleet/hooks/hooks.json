@@ -1,6 +1,18 @@
 {
-  "description": "Renews the lease of the fleet task claim whose worktree the session works in.",
+  "description": "Puts the checkout's pinned toolchain on the session's PATH in the checkout and in a claim's worktree, and renews the lease of the fleet task claim whose worktree the session works in.",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/toolchain-env.py"],
+            "timeout": 60
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "hooks": [

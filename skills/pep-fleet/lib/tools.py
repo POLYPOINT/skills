@@ -47,12 +47,13 @@ TOOLS = [
                       "description": "Where the vinculum checkout is or goes; default PEP_FLEET_CHECKOUT, else "
                                      "~/repos/vinculum."}}}},
     {"name": "fleet_health",
-     "description": "Check this machine: tailnet login, broker, tool versions, Docker, free disk, checkout, read "
-                    "token. One PASS or FAIL line per check, then the capabilities it offers.",
+     "description": "Check this machine: tailnet login, broker, tool versions, the checkout's mise toolchain, "
+                    "Docker, free disk, checkout, read token. One PASS or FAIL line per check, then the capabilities "
+                    "it offers.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
-     "description": "Claim a fleet task through the broker and make its worktree: the next free one, a named "
-                    "issue, or the next free one under a feature.",
+     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
+                    "the next free one, a named issue, or the next free one under a feature.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The issue to take."},
          "feature": {"type": "integer", "minimum": 1,
@@ -194,7 +195,7 @@ class Fleet:
             result = run([mise, "install"], cwd=str(target), timeout=CLONE_SECONDS, extra_path=extra,
                          extra_env={"MISE_YES": "1"})
             if result.returncode:
-                say("mise install", f"failed: {failure(result)}", True)
+                say("mise install", f"failed: {mise_failure(result)}", True)
             else:
                 say("mise install", f"done in {target}")
         elif mise:
@@ -337,6 +338,7 @@ class Fleet:
         rows.append(("broker", *broker))
         checkout = pepfleet.checkout_path()
         rows.append(("versions", *self._versions(checkout)))
+        rows.append(("toolchain", *self._toolchain(checkout)))
         docker = docker_answers()
         rows.append(("docker", docker, "docker info answers" if docker else "docker info does not answer: start "
                      "your Docker engine, or run fleet_setup"))
@@ -387,6 +389,40 @@ class Fleet:
         return True, ", ".join(have) + " as pinned" + "".join(f"; {note}" for note in notes)
 
     @staticmethod
+    def _toolchain(checkout: Path) -> tuple:
+        """The tools the checkout pins for mise, each installed and active at its pin. The pins are the rows of
+        `mise ls --current` that a config file in the checkout's root requests, found by path rather than by a scope
+        flag: older mise lacks --no-global, and mise 2027.7 removes its old name --local."""
+        mise = mise_cli()
+        if mise is None:
+            return False, "mise is not installed: run fleet_setup"
+        if not (checkout / ".git").exists():
+            return False, f"no checkout at {checkout}: run fleet_setup"
+        result = run([mise, "ls", "--current", "--json"], cwd=str(checkout), timeout=60, extra_path=brew_bins())
+        listed = pepfleet.json_or_none(result.stdout.encode()) if result.returncode == 0 else None
+        if not isinstance(listed, dict):
+            return False, mise_failure(result) if result.returncode else "mise ls --current --json printed no list"
+        root = os.path.realpath(checkout)
+        pinned, problems = [], []
+        for tool, rows in listed.items():
+            for row in rows if isinstance(rows, list) else []:
+                path = (row.get("source") or {}).get("path") if isinstance(row, dict) else None
+                if not isinstance(path, str) or os.path.dirname(os.path.realpath(path)) != root:
+                    continue
+                version = f"{tool} {row.get('version')}"
+                if not row.get("installed"):
+                    problems.append(f"{version} not installed: run fleet_setup")
+                elif not row.get("active"):
+                    problems.append(f"{version} installed but not active in {checkout}")
+                else:
+                    pinned.append(version)
+        if problems:
+            return False, "; ".join(problems)
+        if not pinned:
+            return False, f"{checkout} pins no tool for mise: pull main there, then run fleet_setup"
+        return True, ", ".join(pinned) + " as the checkout pins"
+
+    @staticmethod
     def _disk() -> tuple:
         try:
             usage = shutil.disk_usage(str(Path.home()))
@@ -429,6 +465,10 @@ class Fleet:
         checkout = pepfleet.checkout_path()
         if not (checkout / ".git").exists():
             raise FleetError(f"no checkout at {checkout}: run fleet_setup first")
+        mise = mise_cli()
+        if mise is None:
+            raise FleetError("mise is not installed, and the task's worktree needs its toolchain: run fleet_setup "
+                             "first")
         named = issue is not None or feature is not None
         title = url = None
         if issue is None:
@@ -449,7 +489,7 @@ class Fleet:
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
         made = {}
         try:
-            return self._prepare(checkout, issue, title, url, claimed, made), False
+            return self._prepare(checkout, mise, issue, title, url, claimed, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
@@ -466,7 +506,7 @@ class Fleet:
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
-    def _prepare(self, checkout: Path, issue: int, title, url, claimed: dict, made: dict) -> str:
+    def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, made: dict) -> str:
         if not isinstance(title, str) or not title:
             title, url = self._issue(issue)
         git(checkout, "fetch", "--prune", "--quiet", "origin")
@@ -494,6 +534,11 @@ class Fleet:
             raise FleetError(f"origin has the push URL {', '.join(others)} besides the broker's, and git would push "
                              "there too: remove it with `git config --unset-all remote.origin.pushurl` in the "
                              "checkout, or with --global, then take the task again")
+        # The task's branch may pin a tool the checkout's main does not.
+        installed = run([mise, "install"], cwd=str(worktree), timeout=INSTALL_SECONDS, extra_path=brew_bins(),
+                        extra_env={"MISE_YES": "1"})
+        if installed.returncode:
+            raise FleetError(f"no toolchain in {worktree}: {mise_failure(installed)}")
         key = pepfleet.key_file(issue)
         if not key.exists():
             result = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pep-fleet #{issue}", "-f",
@@ -508,6 +553,7 @@ class Fleet:
         return "\n".join([
             f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
             f"worktree: {worktree} on {branch}, from {start}",
+            "toolchain: mise install done in the worktree",
             f"pushes: `git push origin {branch}` goes through the broker; `--force-with-lease` forces",
             f"SSH key: {key}",
             "",
@@ -579,6 +625,20 @@ class Fleet:
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
+
+
+def mise_cli() -> str | None:
+    return pepfleet.which("mise", brew_bins())
+
+
+def mise_failure(result) -> str:
+    """Why a mise command failed: its first error line, not the version and --verbose lines that follow it."""
+    errors = [line.strip()[len("mise ERROR"):].strip() for line in (result.stderr or "").splitlines()
+              if line.strip().startswith("mise ERROR")]
+    errors = [error for error in errors if error and not error.startswith(("Version:", "Run with --verbose"))]
+    if not errors:
+        return failure(result)
+    return f"mise {' '.join(str(part) for part in result.args[1:3])} exited {result.returncode}: {errors[0]}"
 
 
 def docker_answers(extra_path=()) -> bool:
