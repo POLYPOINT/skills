@@ -1,11 +1,18 @@
 """git-remote-pepfleet: `git push origin <branch>` in a task worktree sends the broker a bundle of that branch."""
 
+import hashlib
 import os
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
 
 from tests.support import BIN, FleetCase, ServerProcess, pepfleet
+
+GIT_LFS = shutil.which("git-lfs") or next(
+    (path for path in ("/opt/homebrew/bin/git-lfs", "/usr/local/bin/git-lfs") if os.access(path, os.X_OK)), None)
+# A screenshot's size, with the bytes a multipart body must carry as they are.
+SHOT = bytes(range(256)) * 1200 + b"\r\n--pep-fleet-\r\n\r\n"
 
 
 class RemoteHelperTest(FleetCase):
@@ -34,6 +41,22 @@ class RemoteHelperTest(FleetCase):
         return subprocess.run(["git", "push", *args], cwd=self.worktree, env=env, capture_output=True, text=True,
                               timeout=120)
 
+    def pointer(self, content: bytes, stored: bool = True) -> tuple:
+        """(oid, pointer text) of an LFS object, stored in the checkout's LFS store unless stored is False."""
+        oid = hashlib.sha256(content).hexdigest()
+        if stored:
+            path = self.box.checkout / ".git" / "lfs" / "objects" / oid[0:2] / oid[2:4] / oid
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        return oid, f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(content)}\n"
+
+    def commit_files(self, files: dict, message: str) -> str:
+        for name, text in files.items():
+            (self.worktree / name).write_text(text)
+        self.box.git("add", *files, cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", message, cwd=self.worktree)
+        return self.box.git("rev-parse", "HEAD", cwd=self.worktree)
+
     def github(self, ref):
         result = subprocess.run(["git", "-C", str(self.box.github), "rev-parse", "--verify", "-q", ref],
                                 env=os.environ, capture_output=True, text=True)
@@ -49,9 +72,10 @@ class RemoteHelperTest(FleetCase):
         self.assertIsNone(push["lease"])
         self.assertEqual(push["heads"], [[sha, self.ref]])
         self.assertEqual(push["prerequisites"], [self.main])
+        self.assertEqual((push["content_type"], push["lfs"]), ("application/octet-stream", None))
         self.assertEqual(self.github(self.ref), sha)
         self.assertEqual(self.box.git("rev-parse", f"refs/remotes/origin/{self.branch}", cwd=self.worktree), sha)
-        self.assertIn(f"the broker pushed {self.branch} at {sha[:9]} (pushed)", result.stderr)
+        self.assertIn(f"the broker pushed {self.branch} at {sha[:9]} (pushed)\n", result.stderr)
         tokens = self.broker.seen("POST", "/v1/donor/token")
         self.assertEqual([entry["query"] for entry in tokens], [{"kind": "github", "issue": "7"}, {"kind": "github"}])
 
@@ -149,6 +173,69 @@ class RemoteHelperTest(FleetCase):
         result = self.push("--dry-run", "origin", self.branch)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.broker.seen("POST", "/v1/donor/push"), [])
+
+    def test_a_new_lfs_pointer_sends_its_object_with_the_bundle(self):
+        oid, text = self.pointer(SHOT)
+        sha = self.commit_files({".gitattributes": "*.png filter=lfs diff=lfs merge=lfs -text\n", "shot.png": text},
+                                "a screenshot")
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        push = self.broker.pushes[0]
+        self.assertEqual(push["content_type"], "multipart/form-data")
+        self.assertEqual(push["lfs"], {oid: SHOT})
+        self.assertEqual((push["heads"], push["prerequisites"]), ([[sha, self.ref]], [self.main]))
+        self.assertEqual(self.github(self.ref), sha)
+        self.assertIn(f"the broker pushed {self.branch} at {sha[:9]} (pushed), 1 LFS object uploaded",
+                      result.stderr)
+
+    def test_an_lfs_object_missing_locally_is_left_out(self):
+        kept, kept_text = self.pointer(SHOT)
+        _, missing_text = self.pointer(SHOT[::-1], stored=False)
+        self.commit_files({"kept.png": kept_text, "missing.png": missing_text}, "two screenshots")
+        self.assertEqual(self.push("origin", self.branch).returncode, 0)
+        self.assertEqual(self.broker.pushes[0]["lfs"], {kept: SHOT})
+        self.commit_files({"only-missing.png": self.pointer(b"elsewhere", stored=False)[1]}, "one more")
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.broker.pushes[1]["content_type"], self.broker.pushes[1]["lfs"]),
+                         ("application/octet-stream", None))
+
+    def test_a_pointer_github_has_already_sends_no_object(self):
+        seed = self.box.root / "seed"
+        _, text = self.pointer(SHOT)
+        (seed / "old.png").write_text(text)
+        self.box.git("add", "old.png", cwd=seed)
+        self.box.git("commit", "-q", "-m", "an older screenshot", cwd=seed)
+        self.box.git("-C", str(self.box.github), "fetch", "-q", str(seed), "refs/heads/main:refs/heads/main")
+        self.box.git("fetch", "-q", "origin", cwd=self.worktree)
+        self.box.git("reset", "-q", "--hard", "origin/main", cwd=self.worktree)
+        self.commit("first")
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.broker.pushes[0]["content_type"], self.broker.pushes[0]["lfs"]),
+                         ("application/octet-stream", None))
+
+    @unittest.skipIf(GIT_LFS is None, "git-lfs is not installed")
+    def test_a_real_push_runs_the_agent_and_uploads_nothing_with_the_read_token(self):
+        os.symlink(os.path.realpath(GIT_LFS), self.box.root / "real" / "git-lfs")
+        os.symlink("/bin/sh", self.box.root / "real" / "sh")  # git-lfs starts a custom transfer agent through sh
+        read = f"{self.broker.url}/lfs-read/info/lfs"
+        self.box.git("config", "lfs.url", read, cwd=self.box.checkout)
+        self.box.git("lfs", "install", "--local", cwd=self.box.checkout)
+        (self.worktree / ".gitattributes").write_text("*.png filter=lfs diff=lfs merge=lfs -text\n")
+        (self.worktree / "shot.png").write_bytes(SHOT)
+        # A pointer whose object only GitHub has: git-lfs lets it through, and the broker checks it.
+        (self.worktree / "elsewhere.png").write_text(self.pointer(b"on GitHub", stored=False)[1])
+        self.box.git("add", ".gitattributes", "shot.png", "elsewhere.png", cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", "a screenshot", cwd=self.worktree)
+        oid = hashlib.sha256(SHOT).hexdigest()
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.broker.pushes[0]["lfs"], {oid: SHOT})
+        self.assertEqual([entry["path"] for entry in self.broker.requests if entry["path"].startswith("/lfs-read")],
+                         [])
+        # Downloads keep the checkout's lfs.url, the read token's.
+        self.assertIn(f"Endpoint={read} ", self.box.git("lfs", "env", cwd=self.worktree))
 
     def test_the_main_checkout_still_pushes_to_its_url(self):
         url = self.box.git("remote", "get-url", "--push", "origin", cwd=self.box.checkout)

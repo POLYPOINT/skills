@@ -7,10 +7,12 @@ python3. Its git runs without auto-maintenance and without the system's or the u
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -296,10 +298,11 @@ class FakeBroker:
         length = int(handler.headers.get("Content-Length") or 0)
         body = handler.rfile.read(length) if length else b""
         entry = {"method": method, "path": parsed.path, "query": query, "length": len(body),
-                 "authorization": handler.headers.get("Authorization")}
+                 "authorization": handler.headers.get("Authorization"),
+                 "content_type": handler.headers.get("Content-Type")}
         with self.lock:
             self.requests.append(entry)
-        status, answer = self.route(method, parsed.path, query, body)
+        status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
         data = json.dumps(answer).encode()
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
@@ -307,7 +310,7 @@ class FakeBroker:
         handler.end_headers()
         handler.wfile.write(data)
 
-    def route(self, method: str, path: str, query: dict, body: bytes):
+    def route(self, method: str, path: str, query: dict, body: bytes, content_type: str = ""):
         if (method, path) in self.refuse:
             status, message = self.refuse[(method, path)]
             return status, {"error": message}
@@ -342,7 +345,7 @@ class FakeBroker:
             return 201, {"token": token, "expires_at": rfc3339(3600), "permissions": {"contents": "read"},
                          "repository": REPOSITORY}
         if method == "POST" and path == "/v1/donor/push":
-            return self.push(query, body)
+            return self.push(query, body, content_type)
         if method == "GET" and parts[:3] == ["repos", *REPOSITORY.split("/")] and parts[3:4] == ["issues"]:
             n = int(parts[4])
             if n not in self.titles:
@@ -350,14 +353,27 @@ class FakeBroker:
             return 200, {"number": n, "title": self.titles[n], "html_url": f"https://example.com/issues/{n}"}
         return 404, {"error": f"no route {method} {path}"}
 
-    def push(self, query: dict, body: bytes):
+    def push(self, query: dict, body: bytes, content_type: str):
         issue, lease = int(query["issue"]), query.get("lease")
         if issue not in self.claims:
             return 403, {"error": f"no live claim of yours on #{issue}"}
+        lfs = None
+        if content_type.startswith("multipart/form-data"):
+            parts = multipart_parts(content_type, body)
+            if not parts or parts[0][0] != "bundle" or parts[0][1] is not None:
+                return 422, {"error": "the first part is the bundle"}
+            body, lfs = parts[0][2], {}
+            for name, oid, content in parts[1:]:
+                if name != "lfs" or hashlib.sha256(content).hexdigest() != oid:
+                    return 422, {"error": f"the part {name} {oid} is no LFS object of its oid"}
+                lfs[oid] = content
+        elif content_type != "application/octet-stream":
+            return 415, {"error": f"no body of {content_type}"}
         header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
         prerequisites = [line[1:41] for line in header if line.startswith("-")]
         heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
-        record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites}
+        record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites,
+                  "content_type": content_type.split(";")[0], "lfs": lfs}
         self.pushes.append(record)
         if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{issue}-"):
             return 422, {"error": "the bundle holds one ref, the claim's branch"}
@@ -380,7 +396,30 @@ class FakeBroker:
             run("update-ref", "-d", "refs/incoming/x")
         finally:
             os.unlink(stream.name)
-        return 200, {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
+        answer = {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
+        return 200, answer if lfs is None else {**answer, "lfs": len(lfs)}
+
+
+def multipart_parts(content_type: str, body: bytes) -> list:
+    """(name, filename, content) of each part of a multipart/form-data body, strict about the CRLFs."""
+    found = re.search(r'boundary="?([^";]+)"?', content_type)
+    if not found:
+        return []
+    delimiter = b"\r\n--" + found.group(1).encode()
+    chunks = (b"\r\n" + body).split(delimiter)
+    if chunks[0] or not chunks[-1].startswith(b"--"):
+        return []
+    parts = []
+    for chunk in chunks[1:-1]:
+        head, separator, content = chunk.partition(b"\r\n\r\n")
+        disposition = next((line for line in head.decode().split("\r\n")
+                            if line.lower().startswith("content-disposition: form-data;")), "")
+        name = re.search(r'; name="([^"]*)"', disposition)
+        filename = re.search(r'; filename="([^"]*)"', disposition)
+        if not (separator and head.startswith(b"\r\n") and name):
+            return []
+        parts.append((name.group(1), filename.group(1) if filename else None, content))
+    return parts
 
 
 class FleetCase(unittest.TestCase):

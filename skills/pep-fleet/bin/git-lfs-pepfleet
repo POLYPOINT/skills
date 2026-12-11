@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""git-lfs standalone transfer agent of a task worktree's pushes: it uploads nothing and defers the upload to the push.
+
+fleet_take_task points a task worktree's lfs.pushurl at https://pep-fleet.invalid/<n> and makes this agent the
+standalone transfer agent of that URL, so git-lfs's pre-push hook never uploads with the read token. The agent
+answers each upload as complete without sending a byte. git-remote-pepfleet then sends the LFS objects the pushed
+commits add along with the bundle, and the broker uploads the ones GitHub lacks before it pushes the branch. A
+download never comes here, since downloads keep lfs.url; one that does gets an error.
+
+Protocol: https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md
+"""
+
+import json
+import sys
+
+DOWNLOAD = "git-lfs-pepfleet only defers uploads to the push; downloads go to lfs.url"
+
+
+def answer(message: dict) -> None:
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for line in iter(sys.stdin.readline, ""):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            print(f"git-lfs-pepfleet: not a JSON event: {line.strip()}", file=sys.stderr)
+            return 1
+        kind = event.get("event") if isinstance(event, dict) else None
+        if kind == "init":
+            answer({})
+        elif kind == "upload":
+            answer({"event": "complete", "oid": event.get("oid")})
+        elif kind == "download":
+            answer({"event": "complete", "oid": event.get("oid"), "error": {"code": 1, "message": DOWNLOAD}})
+        elif kind == "terminate":
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

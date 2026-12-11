@@ -9,12 +9,18 @@ with the address <n>. It speaks git's remote-helper protocol with the capabiliti
 - `push <src>:<dst>` takes refs/heads/<n>-<slug> only, pushed as itself. The helper bundles that one ref without
   what GitHub has (its tip of the branch and main) and POSTs the bundle to the broker, which pushes it with the
   fleet App. `option cas <ref>:<sha>`, from --force-with-lease, becomes the broker's lease, which a force needs.
+- A bundle carries an LFS file's pointer, not its object. When the bundled commits add pointers whose objects are in
+  the local LFS store, the POST is multipart/form-data instead: the part "bundle", then one part "lfs" per object,
+  its filename the oid. The broker uploads the objects GitHub lacks before it pushes. An object not present locally
+  stays out, and the broker accepts its pointer when GitHub has the object. git-lfs-pepfleet, the worktree's LFS
+  transfer agent for pushes, uploads nothing, so git-lfs's pre-push hook leaves the objects to this helper.
 
 The read token never pushes.
 """
 
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -27,6 +33,9 @@ from pepfleet import FleetError  # noqa: E402
 PUSH_SECONDS = 600
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+OID = re.compile(r"[0-9a-f]{64}")
+POINTER_VERSION = "version https://git-lfs.github.com/spec/v1"
+POINTER_LIMIT = 1024  # git-lfs reads no blob of this size or larger as a pointer
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -98,14 +107,22 @@ class Helper:
         if self.dry_run:
             return
         remote = self.remote if self.remote is not None else self.list_remote()
-        body = self._bundle(target, sha, remote)
+        exclude = self._exclusions(target, sha, remote)
+        body, content_type = self._bundle(target, exclude), "application/octet-stream"
+        objects = lfs_objects(sha, exclude)
+        if objects:
+            body, content_type = multipart(body, objects)
         answer = pepfleet.request("POST", "/v1/donor/push", {"issue": self.issue, "lease": lease}, body=body,
-                                  content_type="application/octet-stream", timeout=PUSH_SECONDS)
+                                  content_type=content_type, timeout=PUSH_SECONDS)
+        uploaded = answer.get("lfs")
         print(f"pep-fleet: the broker pushed {answer.get('branch') or target} at {str(answer.get('sha'))[:9]}"
-              f" ({answer.get('result') or 'pushed'})", file=sys.stderr, flush=True)
+              f" ({answer.get('result') or 'pushed'})"
+              + (f", {uploaded} LFS object{'' if uploaded == 1 else 's'} uploaded" if type(uploaded) is int else ""),
+              file=sys.stderr, flush=True)
 
-    def _bundle(self, ref: str, sha: str, remote: dict) -> bytes:
-        """A bundle of ref alone, without the commits GitHub has."""
+    @staticmethod
+    def _exclusions(ref: str, sha: str, remote: dict) -> list:
+        """The commits the bundle and its LFS objects leave out: what GitHub has of the branch and of main."""
         exclude = []
         for candidate in (remote.get(ref), remote.get("refs/heads/main"),
                           git("rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()):
@@ -116,6 +133,11 @@ class Helper:
             # GitHub has the tip already, as for a new branch at main's tip: the commit itself goes. Leaving the
             # tip out instead would bundle the whole history, which the broker refuses.
             exclude = git("rev-parse", f"{sha}^@").stdout.split()
+        return exclude
+
+    @staticmethod
+    def _bundle(ref: str, exclude: list) -> bytes:
+        """A bundle of ref alone, without the excluded commits."""
         handle, path = tempfile.mkstemp(prefix="pep-fleet-", suffix=".bundle")
         os.close(handle)
         try:
@@ -126,6 +148,77 @@ class Helper:
                 return stream.read()
         finally:
             os.unlink(path)
+
+
+def git_batch(args: list, data: bytes) -> bytes:
+    """The output of a git command that reads its input from stdin."""
+    try:
+        result = subprocess.run(["git", *args], input=data, capture_output=True, env=pepfleet.tool_env(),
+                                timeout=PUSH_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise FleetError(f"git {' '.join(args[:2])} ran past {PUSH_SECONDS} s") from None
+    if result.returncode:
+        why = pepfleet.last_line(result.stderr.decode("utf-8", "replace"))
+        raise FleetError(f"git {' '.join(args[:2])} exited {result.returncode}" + (f": {why}" if why else ""))
+    return result.stdout
+
+
+def pointer_oid(blob: bytes):
+    """The oid of a git-lfs pointer file, None for any other blob."""
+    lines = blob.decode("utf-8", "replace").split("\n")
+    if lines[0] != POINTER_VERSION:
+        return None
+    fields = dict(line.split(" ", 1) for line in lines[1:] if " " in line)
+    oid, size = fields.get("oid", ""), fields.get("size", "")
+    return oid[len("sha256:"):] if oid.startswith("sha256:") and OID.fullmatch(oid[7:]) and size.isdigit() else None
+
+
+def lfs_objects(sha: str, exclude: list) -> list:
+    """(oid, path) of each LFS object a pointer in the commits from sha, without the excluded ones, names and the
+    local LFS store holds."""
+    listed = git("rev-list", "--objects", sha, *[f"^{commit}" for commit in exclude]).stdout
+    names = "".join(line.split(" ", 1)[0] + "\n" for line in listed.splitlines() if line)
+    if not names:
+        return []
+    checked = git_batch(["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], names.encode())
+    small = [fields[0] for fields in (line.split() for line in checked.decode().splitlines())
+             if len(fields) == 3 and fields[1] == "blob" and int(fields[2]) < POINTER_LIMIT]
+    if not small:
+        return []
+    blobs, oids, at = git_batch(["cat-file", "--batch"], "".join(f"{name}\n" for name in small).encode()), [], 0
+    while at < len(blobs):
+        end = blobs.index(b"\n", at)
+        size = int(blobs[at:end].split()[2])
+        oid = pointer_oid(blobs[end + 1:end + 1 + size])
+        if oid and oid not in oids:
+            oids.append(oid)
+        at = end + 1 + size + 1
+    if not oids:
+        return []
+    common = os.path.abspath(git("rev-parse", "--git-common-dir").stdout.strip())
+    storage = os.path.expanduser(git("config", "--get", "lfs.storage", check=False).stdout.strip())
+    media = os.path.join(common, storage or "lfs", "objects")
+    paths = [(oid, os.path.join(media, oid[0:2], oid[2:4], oid)) for oid in oids]
+    return [(oid, path) for oid, path in paths if os.path.isfile(path)]
+
+
+def multipart(bundle: bytes, objects: list) -> tuple:
+    """(body, content type) of a multipart/form-data POST of the bundle and the LFS objects."""
+    boundary = f"pep-fleet-{secrets.token_hex(16)}"
+    body = bytearray()  # http.client sends a bytearray as it is, where it would copy bytes onto the headers
+
+    def part(disposition: str, content: bytes) -> None:
+        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\n"
+                    "Content-Type: application/octet-stream\r\n\r\n".encode())
+        body.extend(content)
+        body.extend(b"\r\n")
+
+    part('name="bundle"', bundle)
+    for oid, path in objects:
+        with open(path, "rb") as stream:
+            part(f'name="lfs"; filename="{oid}"', stream.read())
+    body.extend(f"--{boundary}--\r\n".encode())
+    return body, f"multipart/form-data; boundary={boundary}"
 
 
 def main(argv) -> int:

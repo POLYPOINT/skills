@@ -30,7 +30,8 @@ A SessionStart hook puts the toolchain mise resolves on the session's `PATH`, wi
 The broker mints every token; the MCP server keeps them in memory and hands them out over a socket only you can open. Nothing is written to disk.
 
 - `git-credential-pepfleet` gives git a read-only token for github.com, for clones and fetches.
-- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>` sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces.
+- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>` sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces. When the pushed commits add Git LFS pointers, the LFS objects the worktree holds go along with the bundle, and the broker uploads the ones GitHub lacks before it pushes.
+- `git-lfs-pepfleet` is the LFS transfer agent of a task worktree's `lfs.pushurl`: it answers git-lfs's pre-push uploads as done without sending anything, since `git-remote-pepfleet` carries the objects. Downloads keep `lfs.url` and the read-only token.
 - `pep-fleet-token github [--issue <n>]` and `pep-fleet-token ado` print a token, for `GH_TOKEN` and the like.
 
 Each of them needs a running Claude Code session with the plugin, which runs the MCP server.

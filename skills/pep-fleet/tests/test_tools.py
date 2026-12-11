@@ -167,6 +167,14 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
         with self.assertRaises(AssertionError):
             self.box.git("config", "--get", "remote.origin.pushurl", cwd=self.box.checkout)
+        lfs = "https://pep-fleet.invalid/7"
+        lines = self.box.git("config", "--worktree", "--get-regexp", r"^lfs\.", cwd=worktree).splitlines()
+        self.assertEqual(dict(line.split(" ", 1) for line in lines), {
+            "lfs.pushurl": lfs, f"lfs.{lfs}.standalonetransferagent": "pepfleet", f"lfs.{lfs}.locksverify": "false",
+            "lfs.customtransfer.pepfleet.path": "git-lfs-pepfleet", "lfs.customtransfer.pepfleet.concurrent": "false",
+            "lfs.allowincompletepush": "true"})
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get", "lfs.pushurl", cwd=self.box.checkout)
         key = pepfleet.key_file(7)
         self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
         self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 "))
