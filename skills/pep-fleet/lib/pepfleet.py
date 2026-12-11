@@ -33,10 +33,7 @@ from pathlib import Path
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 BIN = PLUGIN_ROOT / "bin"
 
-# The broker's port on its host. The tailnet policy drops a donor's packets to every other port of a fleet host.
 BROKER_PORT = 8431
-# The tag of the fleet's own hosts, the broker's among them. Other tagged devices, such as the DeployMate envs whose
-# shell a donor gets, are no broker and are never asked.
 FLEET_TAG = "tag:fleet"
 PROBE_SECONDS = 3
 REQUEST_SECONDS = 60

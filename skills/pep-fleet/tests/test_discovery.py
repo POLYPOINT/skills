@@ -43,7 +43,7 @@ class DiscoveryTest(FleetCase):
             pepfleet.broker_url()
 
     def test_a_peer_with_another_tag_is_never_asked(self):
-        self.box.tailscale(peers={"env": peer("127.0.0.1", tags=("tag:deploymate",))})
+        self.box.tailscale(peers={"env": peer("127.0.0.1", tags=("tag:other",))})
         with self.assertRaisesRegex(pepfleet.FleetError, "no peer tagged tag:fleet is online"):
             pepfleet.broker_url()
         self.assertEqual(self.broker.seen("GET", "/v1/donor/whoami"), [])
