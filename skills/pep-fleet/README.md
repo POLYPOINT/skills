@@ -56,13 +56,13 @@ What the sum misses:
 
 - a session that began outside the worktree and then worked in it, such as one started in the checkout;
 - a session of a Claude Code with another `CLAUDE_CONFIG_DIR` than the MCP server's;
-- transcripts Claude Code deleted before the report.
+- transcripts Claude Code deleted before the first report.
 
-A report the broker does not take, for want of a broker, a timeout or an error, is sent again on the same span at the next start of a server, and `fleet_status` lists it until then. One the broker refuses (HTTP 400 or 403) is not sent again. A claim taken before the broker kept claim windows has none, and gets no report.
+A report the broker does not take, for want of a broker, a timeout or an error, is sent again unchanged at the next start of a server, and `fleet_status` lists it until then. One the broker refuses (HTTP 400 or 403) is not sent again. A renewal after a lapsed lease moves the window's end, and the longer span is summed again. A claim taken before the broker kept claim windows has none, and gets no report.
 
 ## State
 
-`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys, the server sockets, and each claim's window with the state of its usage report (`usage.json`), which outlives the claim's release. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
+`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys, the server sockets, and each claim's window with the state of its usage report and the report sent first (`usage.json`), which outlives the claim's release. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
 
 ## Tests
 

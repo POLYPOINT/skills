@@ -11,9 +11,11 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
     reported_at         when it took it
     refused             the broker's refusal of a report, which sending it again would not change
     error               why the last report did not reach the broker
+    sent                the first report sent on the span and that span's until
 
 A window is due once its until has passed and the broker has neither taken nor refused a report on that span. A
-renew after a lapse moves until, and the longer span is reported again.
+report sent again on the same span is the first one unchanged: the broker may have taken it, and Claude Code may
+have deleted transcripts since. A renew after a lapse moves until, and the longer span is summed and reported again.
 """
 
 from __future__ import annotations
@@ -278,7 +280,13 @@ def report(issue: int, claimed_at: str) -> str:
         if parse_time(until) > time.time():
             # A renewal since the start chose the window: a report now would mark a span not yet over as reported.
             return f"not reported yet: the claim was renewed, and its window runs until {until}"
-        body = {"claimed_at": claimed_at, **tally(window.get("worktree"), parse_time(claimed_at), parse_time(until))}
+        sent = window.get("sent")
+        if isinstance(sent, dict) and sent.get("until") == until and isinstance(sent.get("body"), dict):
+            body = sent["body"]
+        else:
+            body = {"claimed_at": claimed_at,
+                    **tally(window.get("worktree"), parse_time(claimed_at), parse_time(until))}
+            _keep_sent(issue, claimed_at, until, body)
         try:
             pepfleet.request("POST", f"/v1/donor/claims/{issue}/usage", body=json.dumps(body).encode(),
                              content_type="application/json", timeout=REPORT_SECONDS)
@@ -294,6 +302,17 @@ def report(issue: int, claimed_at: str) -> str:
             return _told(body)
         _settle(issue, claimed_at, until, error=failure)
         return f"not reported yet: {failure}. The next start of a pep-fleet MCP server sends it again."
+
+
+def _keep_sent(issue: int, claimed_at: str, until: str, body: dict) -> None:
+    """Keep the report about to be sent on the span up to until, before the broker can take it."""
+
+    def edit(found: list) -> None:
+        for window in found:
+            if window["issue"] == issue and window["claimed_at"] == claimed_at and window["until"] == until:
+                window["sent"] = {"until": until, "body": body}
+
+    _change(edit)
 
 
 def _settle(issue: int, claimed_at: str, until: str, reported: bool = False, refused: str | None = None,

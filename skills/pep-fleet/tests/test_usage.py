@@ -3,16 +3,20 @@ next start for a claim that lapsed or a report that failed."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 import unittest
+import urllib.parse
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from tests.support import LIB, LOGIN, FleetCase, ServerProcess, pepfleet, stamp, usage
 
@@ -115,6 +119,20 @@ class UsageCase(FleetCase):
 
     def sent(self) -> list:
         return [json.loads(entry["body"]) for entry in self.broker.seen("POST", USAGE)]
+
+    @contextlib.contextmanager
+    def answers_lost(self):
+        """The broker takes each usage report, and its answer does not reach the plugin, as at a read timeout."""
+        real = pepfleet.http
+
+        def http(method, url, *args, **kwargs):
+            answer = real(method, url, *args, **kwargs)
+            if method == "POST" and urllib.parse.urlsplit(url).path == USAGE:
+                raise socket.timeout("timed out")
+            return answer
+
+        with mock.patch.object(pepfleet, "http", http):
+            yield
 
 
 class TallyTest(UsageCase):
@@ -264,6 +282,37 @@ class ReleaseTest(UsageCase):
         self.assertEqual(usage.report_ended(), [])
         self.assertEqual(len(self.broker.seen("POST", USAGE)), 2)
         self.assertNotIn("usage reports", self.fleet.call("fleet_status", {})[0])
+
+    def test_a_report_whose_answer_was_lost_is_sent_again_unchanged_once_its_transcripts_are_gone(self):
+        self.hold_claim()
+        transcript = self.session(self.worktree).reply(60, usage=tokens(1, 2, 3, 4, 5)).save().path
+        with self.answers_lost():
+            text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn("usage: not reported yet: the broker at", text)
+        os.unlink(transcript)  # Claude Code's cleanupPeriodDays, before the next start
+        [line] = usage.report_ended()
+        self.assertEqual(line, f"#7 from {self.claimed_at}: reported 1 session from {stamp(self.claimed + 60)} to "
+                               f"{stamp(self.claimed + 60)} on {OPUS}")
+        first, again = self.sent()
+        self.assertEqual(first["sessions"], 1)
+        self.assertEqual(again, first)
+        self.assertEqual(self.broker.reports, [(7, first), (7, first)])
+        self.assertEqual(usage.pending(), [])
+
+    def test_a_report_whose_answer_was_lost_is_summed_again_once_a_renewal_moved_its_end(self):
+        self.hold_claim(until=self.claimed + 1800)
+        self.session(self.worktree).reply(60, usage=tokens(1)).reply(2400, usage=tokens(100)).save()
+        with self.answers_lost():
+            [line] = usage.report_ended()
+        self.assertIn("not reported yet: the broker at", line)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # a renew after the lapse
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn("usage: reported 1 session", text)
+        self.assertEqual([body["models"][OPUS]["input"] for body in self.sent()], [1, 101])
+        window = self.window()
+        self.assertEqual(window["reported_until"], window["until"])
 
     def test_no_broker_keeps_the_report_for_the_next_start(self):
         self.hold_claim(until=self.claimed + 1800)
