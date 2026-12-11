@@ -1,6 +1,5 @@
 """hooks/toolchain-env.py: a session in the checkout or a claim's worktree gets the toolchain mise resolves there."""
 
-import importlib.util
 import io
 import json
 import os
@@ -10,7 +9,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, pepfleet
+from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_hook, pepfleet
 
 SHELLS = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
 
@@ -34,9 +33,7 @@ class ToolchainHookTest(FleetCase):
         patcher = mock.patch.dict(os.environ, {"CLAUDE_ENV_FILE": str(self.env_file)})
         patcher.start()
         self.addCleanup(patcher.stop)
-        spec = importlib.util.spec_from_file_location("toolchain_env", TOOLCHAIN_HOOK)
-        self.hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.hook)
+        self.hook = load_hook(TOOLCHAIN_HOOK)
 
     def start(self, cwd):
         self.hook.main(io.StringIO(json.dumps({"hook_event_name": "SessionStart", "session_id": "s",
@@ -51,9 +48,6 @@ class ToolchainHookTest(FleetCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.splitlines()
 
-    def install(self, tool, version):
-        return self.box.root / "mise-installs" / tool / version
-
     def mise_calls(self):
         return [call[1:-1] for call in self.box.calls() if call[0] == "mise"]
 
@@ -61,17 +55,17 @@ class ToolchainHookTest(FleetCase):
         self.start(self.worktree / "apis")
         self.assertEqual(self.mise_calls(), [["env", "--json", str(self.worktree)],
                                              ["bin-paths", str(self.worktree)]])
-        bins = [str(self.install(tool, version) / "bin")
+        bins = [str(self.box.mise_home(tool, version) / "bin")
                 for tool, version in sorted({**PINS, "node": "26.9.0"}.items())]
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 path, java_home = self.sourced(shell, "PATH", "JAVA_HOME")
                 self.assertEqual(path, ":".join([*bins, "/usr/bin", "/bin"]))
-                self.assertEqual(java_home, str(self.install("java", PINS["java"])))
+                self.assertEqual(java_home, str(self.box.mise_home("java", PINS["java"])))
 
     def test_a_session_in_the_checkout_gets_the_checkouts_toolchain(self):
         self.start(self.box.checkout)
-        node = str(self.install("node", PINS["node"]) / "bin")
+        node = str(self.box.mise_home("node", PINS["node"]) / "bin")
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertIn(node, self.sourced(shell, "PATH")[0].split(":"))

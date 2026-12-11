@@ -3,7 +3,7 @@
 import os
 import unittest
 
-from tests.support import LOGIN, FleetCase, pepfleet, tools
+from tests.support import LOGIN, PINS, FleetCase, pepfleet, tools
 
 
 class SetupTest(FleetCase):
@@ -50,7 +50,7 @@ class SetupTest(FleetCase):
         self.box.clone()
         lines, failed = self.setup_lines()
         self.assertFalse(failed, "\n".join(lines))
-        self.assertTrue((self.box.root / "mise-installs" / "node" / "26.8.1" / "bin").is_dir())
+        self.assertTrue((self.box.mise_home("node", PINS["node"]) / "bin").is_dir())
         (self.box.root / "mise-fails").touch()
         lines, failed = self.setup_lines()
         self.assertTrue(failed)

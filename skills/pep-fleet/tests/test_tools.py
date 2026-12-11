@@ -84,9 +84,9 @@ class HealthTest(FleetCase):
         self.assertEqual(mise, [["mise", "ls", "--current", "--json", str(self.box.checkout), None]])
 
     def test_a_tool_off_the_checkouts_pin_fails_naming_each(self):
-        shutil.rmtree(self.box.root / "mise-installs" / "node")
+        shutil.rmtree(self.box.mise_home("node", PINS["node"]))
         self.box.mise_installed("node", "26.8.0")
-        shutil.rmtree(self.box.root / "mise-installs" / "java")
+        shutil.rmtree(self.box.mise_home("java", PINS["java"]))
         checks, _, failed = self.health()
         self.assertTrue(failed)
         self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: java temurin-25.0.4.1+1.0.LTS not installed: run "
@@ -193,7 +193,7 @@ class TakeTaskTest(FleetCase):
         worktree = pepfleet.read_claim(7)["worktree"]
         self.assertEqual([call for call in self.box.calls() if call[0] == "mise"],
                          [["mise", "install", worktree, "1"]])
-        self.assertTrue((self.box.root / "mise-installs" / "java" / PINS["java"]).is_dir())
+        self.assertTrue(self.box.mise_home("java", PINS["java"]).is_dir())
 
     def test_a_failed_toolchain_install_releases_the_claim_with_mises_message(self):
         (self.box.root / "mise-fails").touch()

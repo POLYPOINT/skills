@@ -170,15 +170,18 @@ def forget_claim(n: int) -> list:
             os.close(lock)
 
 
+def within(directory: str, root: str) -> bool:
+    """Whether directory is root or lies under it, symlinks resolved."""
+    here, root = os.path.realpath(directory), os.path.realpath(root)
+    return here == root or here.startswith(root + os.sep)
+
+
 def claim_for(directory: str) -> dict | None:
     """The claim whose worktree holds the directory."""
-    here = os.path.realpath(directory)
     for record in claims():
         worktree = record.get("worktree")
-        if isinstance(worktree, str):
-            root = os.path.realpath(worktree)
-            if here == root or here.startswith(root + os.sep):
-                return record
+        if isinstance(worktree, str) and within(directory, worktree):
+            return record
     return None
 
 

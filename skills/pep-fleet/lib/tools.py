@@ -192,10 +192,9 @@ class Fleet:
             pepfleet.save_config(checkout=str(target))
         mise = self._formula(brew, extra, "mise", say)
         if mise and cloned:
-            result = run([mise, "install"], cwd=str(target), timeout=CLONE_SECONDS, extra_path=extra,
-                         extra_env={"MISE_YES": "1"})
-            if result.returncode:
-                say("mise install", f"failed: {mise_failure(result)}", True)
+            why = mise_install(mise, target, CLONE_SECONDS, extra)
+            if why:
+                say("mise install", f"failed: {why}", True)
             else:
                 say("mise install", f"done in {target}")
         elif mise:
@@ -409,13 +408,13 @@ class Fleet:
                 path = (row.get("source") or {}).get("path") if isinstance(row, dict) else None
                 if not isinstance(path, str) or os.path.dirname(os.path.realpath(path)) != root:
                     continue
-                version = f"{tool} {row.get('version')}"
+                pin = f"{tool} {row.get('version')}"
                 if not row.get("installed"):
-                    problems.append(f"{version} not installed: run fleet_setup")
+                    problems.append(f"{pin} not installed: run fleet_setup")
                 elif not row.get("active"):
-                    problems.append(f"{version} installed but not active in {checkout}")
+                    problems.append(f"{pin} installed but not active in {checkout}")
                 else:
-                    pinned.append(version)
+                    pinned.append(pin)
         if problems:
             return False, "; ".join(problems)
         if not pinned:
@@ -547,10 +546,9 @@ class Fleet:
                              "there too: remove it with `git config --unset-all remote.origin.pushurl` in the "
                              "checkout, or with --global, then take the task again")
         # The task's branch may pin a tool the checkout's main does not.
-        installed = run([mise, "install"], cwd=str(worktree), timeout=INSTALL_SECONDS, extra_path=brew_bins(),
-                        extra_env={"MISE_YES": "1"})
-        if installed.returncode:
-            raise FleetError(f"no toolchain in {worktree}: {mise_failure(installed)}")
+        why = mise_install(mise, worktree, INSTALL_SECONDS, brew_bins())
+        if why:
+            raise FleetError(f"no toolchain in {worktree}: {why}")
         key = pepfleet.key_file(issue)
         if not key.exists():
             result = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pep-fleet #{issue}", "-f",
@@ -641,6 +639,13 @@ class Fleet:
 
 def mise_cli() -> str | None:
     return pepfleet.which("mise", brew_bins())
+
+
+def mise_install(mise: str, directory: Path, timeout: float, extra_path: tuple) -> str | None:
+    """`mise install` in directory: None, or why it failed."""
+    result = run([mise, "install"], cwd=str(directory), timeout=timeout, extra_path=extra_path,
+                 extra_env={"MISE_YES": "1"})
+    return mise_failure(result) if result.returncode else None
 
 
 def mise_failure(result) -> str:

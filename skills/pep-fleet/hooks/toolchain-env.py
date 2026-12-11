@@ -33,8 +33,7 @@ def fleet_root(cwd: str) -> str | None:
     if record is not None:
         return record["worktree"]
     checkout = os.path.realpath(pepfleet.checkout_path())
-    here = os.path.realpath(cwd)
-    return checkout if here == checkout or here.startswith(checkout + os.sep) else None
+    return checkout if pepfleet.within(cwd, checkout) else None
 
 
 def exports(root: str) -> list:

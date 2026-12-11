@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import queue
@@ -177,11 +178,13 @@ class Sandbox:
             path.write_text(FAKE.replace("{python}", sys.executable).replace("{root!r}", repr(str(self.root))))
             path.chmod(0o755)
 
-    def mise_installed(self, tool: str, version: str) -> Path:
-        """A tool installed where the fake mise looks; its install directory."""
-        path = self.root / "mise-installs" / tool / version
-        (path / "bin").mkdir(parents=True, exist_ok=True)
-        return path
+    def mise_home(self, tool: str, version: str) -> Path:
+        """Where the fake mise installs a tool."""
+        return self.root / "mise-installs" / tool / version
+
+    def mise_installed(self, tool: str, version: str) -> None:
+        """A tool installed where the fake mise looks."""
+        (self.mise_home(tool, version) / "bin").mkdir(parents=True, exist_ok=True)
 
     def calls(self) -> list:
         try:
@@ -241,6 +244,14 @@ class Sandbox:
 def rfc3339(seconds: float) -> str:
     moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
+
+
+def load_hook(path: Path):
+    """A hook script imported as a module, for a test that calls its functions."""
+    spec = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class FakeBroker:
@@ -310,7 +321,7 @@ class FakeBroker:
         handler.end_headers()
         handler.wfile.write(data)
 
-    def route(self, method: str, path: str, query: dict, body: bytes, content_type: str = ""):
+    def route(self, method: str, path: str, query: dict, body: bytes, content_type: str):
         if (method, path) in self.refuse:
             status, message = self.refuse[(method, path)]
             return status, {"error": message}

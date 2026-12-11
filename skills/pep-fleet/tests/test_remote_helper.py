@@ -2,15 +2,13 @@
 
 import hashlib
 import os
-import shutil
 import subprocess
 import unittest
 from pathlib import Path
 
-from tests.support import BIN, FleetCase, ServerProcess, pepfleet
+from tests.support import BIN, FleetCase, ServerProcess, pepfleet, tools
 
-GIT_LFS = shutil.which("git-lfs") or next(
-    (path for path in ("/opt/homebrew/bin/git-lfs", "/usr/local/bin/git-lfs") if os.access(path, os.X_OK)), None)
+GIT_LFS = pepfleet.which("git-lfs", tools.brew_bins())
 # A screenshot's size, with the bytes a multipart body must carry as they are.
 SHOT = bytes(range(256)) * 1200 + b"\r\n--pep-fleet-\r\n\r\n"
 

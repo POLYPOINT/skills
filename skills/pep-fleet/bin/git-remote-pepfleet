@@ -170,7 +170,8 @@ def pointer_oid(blob: bytes):
         return None
     fields = dict(line.split(" ", 1) for line in lines[1:] if " " in line)
     oid, size = fields.get("oid", ""), fields.get("size", "")
-    return oid[len("sha256:"):] if oid.startswith("sha256:") and OID.fullmatch(oid[7:]) and size.isdigit() else None
+    digest = oid[len("sha256:"):]
+    return digest if oid.startswith("sha256:") and OID.fullmatch(digest) and size.isdigit() else None
 
 
 def lfs_objects(sha: str, exclude: list) -> list:
@@ -178,14 +179,13 @@ def lfs_objects(sha: str, exclude: list) -> list:
     local LFS store holds."""
     listed = git("rev-list", "--objects", sha, *[f"^{commit}" for commit in exclude]).stdout
     names = "".join(line.split(" ", 1)[0] + "\n" for line in listed.splitlines() if line)
-    if not names:
-        return []
     checked = git_batch(["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], names.encode())
     small = [fields[0] for fields in (line.split() for line in checked.decode().splitlines())
              if len(fields) == 3 and fields[1] == "blob" and int(fields[2]) < POINTER_LIMIT]
     if not small:
         return []
-    blobs, oids, at = git_batch(["cat-file", "--batch"], "".join(f"{name}\n" for name in small).encode()), [], 0
+    blobs = git_batch(["cat-file", "--batch"], "".join(f"{name}\n" for name in small).encode())
+    oids, at = [], 0
     while at < len(blobs):
         end = blobs.index(b"\n", at)
         size = int(blobs[at:end].split()[2])
