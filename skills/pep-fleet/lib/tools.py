@@ -278,7 +278,8 @@ class Fleet:
                 say("vinculum", f"failed: {target} exists and is no git checkout; name another with checkout", True)
                 return False
             origin = git(target, "config", "--get", "remote.origin.url", check=False).stdout.strip()
-            if origin.rstrip("/") not in (url, url[:-len(".git")]):
+            # An SSH origin fetches with the developer's own key; the credential helper and LFS stay on HTTPS.
+            if not pepfleet.is_clone_of(origin, repository):
                 say("vinculum", f"failed: {target} is a clone of {origin or 'nothing'}, not {url}; set its origin "
                     "to that URL or name another checkout", True)
                 return False
