@@ -1,0 +1,48 @@
+# pep-fleet
+
+Take PEP fleet tasks on your own Mac. The plugin is a thin client: it sets the machine up, checks it, claims a task through the fleet's broker and makes the task's worktree. Everything with substance comes after the login, from the broker and from the private `vinculum` checkout, whose own skills run the task.
+
+## Install
+
+You need macOS, Claude Code, and the Tailscale client logged in with your company login.
+
+```
+/plugin marketplace add POLYPOINT/skills
+/plugin install pep-fleet@polypoint-skills
+```
+
+Restart Claude Code, then ask it to run `fleet_setup`.
+
+## Tools
+
+| Tool              | What it does                                                                                                                                                                                                                          |
+| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing. One line per step: present, installed or failed. |
+| `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers.                       |
+| `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature, and makes its worktree beside the checkout.                                       |
+| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                             |
+| `fleet_release`   | Releases a claim and deletes its SSH key pair. The worktree stays.                                                                                                                                                                    |
+
+A PostToolUse hook renews the lease of the claim whose worktree the session works in.
+
+## Tokens and git
+
+The broker mints every token; the MCP server keeps them in memory and hands them out over a socket only you can open. Nothing is written to disk.
+
+- `git-credential-pepfleet` gives git a read-only token for github.com, for clones and fetches.
+- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>` sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces.
+- `pep-fleet-token github [--issue <n>]` and `pep-fleet-token ado` print a token, for `GH_TOKEN` and the like.
+
+Each of them needs a running Claude Code session with the plugin, which runs the MCP server.
+
+## State
+
+`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys and the server sockets. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
+
+## Tests
+
+Python 3.9 or newer, standard library only:
+
+```
+cd skills/pep-fleet && python3 -m unittest
+```

@@ -1,0 +1,292 @@
+"""fleet_health, fleet_take_task, fleet_status and fleet_release against the fake broker and the fake GitHub."""
+
+import collections
+import os
+import socket
+import stat
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests.support import LOGIN, FleetCase, pepfleet, server, tools
+
+Usage = collections.namedtuple("Usage", "total used free")
+PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
+
+
+class HealthTest(FleetCase):
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("tailscale", "docker", "claude", "codex")
+        self.box.tailscale()
+        self.box.docker_up()
+        patcher = mock.patch.object(tools.shutil, "disk_usage", return_value=PLENTY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def health(self):
+        text, failed = self.fleet.health()
+        lines = self.lines(text)
+        return {line.split(":", 1)[0]: line for line in lines}, lines, failed
+
+    def test_a_ready_machine_passes_every_line_in_order(self):
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual([line.split(":")[0] for line in lines],
+                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS docker", "PASS disk",
+                          "PASS checkout", "PASS token", "capabilities"])
+        self.assertIn(f"logged in as {LOGIN}", checks["PASS tailnet"])
+        self.assertIn(f"{self.broker.url} knows you as {LOGIN}, a lender", checks["PASS broker"])
+        self.assertIn("claude 2.1.334, codex 0.130.0 as pinned", checks["PASS versions"])
+        self.assertIn("200.0 GB free of 500.0 GB (40%)", checks["PASS disk"])
+        self.assertIn("clean main at", checks["PASS checkout"])
+        self.assertIn("a read token for acme/vinculum mints", checks["PASS token"])
+        self.assertEqual(checks["capabilities"], "capabilities: docker (deploymate is not offered yet)")
+
+    def test_a_tailnet_login_the_broker_does_not_see_fails(self):
+        self.box.tailscale(login="someone@example.org")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertIn(f"logged in as someone@example.org, but the broker sees {LOGIN}", checks["FAIL tailnet"])
+
+    def test_a_stopped_tailnet_and_an_unreachable_broker_fail(self):
+        self.box.tailscale(backend="Stopped")
+        self.broker.close()
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertIn("Tailscale is Stopped", checks["FAIL tailnet"])
+        self.assertIn("does not answer", checks["FAIL broker"])
+        self.assertIn("FAIL token", checks)
+
+    def test_no_codex_passes_and_says_where_the_codex_review_goes(self):
+        os.unlink(self.box.fakes / "codex")
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertIn("claude 2.1.334 as pinned; no codex, so a task's Codex review goes back to the fleet",
+                      checks["PASS versions"])
+
+    def test_a_tool_off_its_pin_fails(self):
+        (self.box.root / "versions" / "claude").write_text("2.1.400 (Claude Code)\n")
+        checks, _, _ = self.health()
+        self.assertIn("claude 2.1.400 (pinned 2.1.334)", checks["FAIL versions"])
+
+    def test_without_docker_the_line_fails_and_no_capability_is_offered(self):
+        os.unlink(self.box.root / "docker-up")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertIn("FAIL docker", checks)
+        self.assertEqual(checks["capabilities"], "capabilities: none (deploymate is not offered yet)")
+
+    def test_little_disk_fails_at_the_fleets_floor(self):
+        with mock.patch.object(tools.shutil, "disk_usage", return_value=Usage(500 * 10 ** 9, 0, 49_990_000_000)):
+            checks, _, _ = self.health()
+        self.assertIn("49.9 GB free of 500.0 GB (10%), under the floor of 50 GB", checks["FAIL disk"])
+
+    def test_a_checkout_off_main_or_dirty_fails(self):
+        self.box.git("checkout", "-q", "-b", "elsewhere", cwd=self.box.checkout)
+        (self.box.checkout / "README.md").write_text("changed\n")
+        checks, _, _ = self.health()
+        self.assertIn("on elsewhere, not main; uncommitted changes to tracked files", checks["FAIL checkout"])
+
+
+class TakeTaskTest(FleetCase):
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("docker")
+        self.box.docker_up()
+
+    def take(self, **arguments):
+        return self.fleet.call("fleet_take_task", arguments)
+
+    def worktree(self, issue, name):
+        return self.box.checkout.parent / f"work-{issue}-{name}"
+
+    def test_a_named_issue_is_claimed_named_and_gets_its_worktree_push_url_and_key(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        claim = self.broker.seen("POST", "/v1/donor/claims/7")
+        self.assertEqual(claim[0]["query"], {"named": "true"})
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next"), [])
+        title = self.broker.seen("GET", "/repos/acme/vinculum/issues/7")
+        self.assertEqual(title[0]["authorization"], "Bearer tok-7-1")
+        branch = "7-pep-a-tidy-up-of-the-dienste-popup-which"
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("symbolic-ref", "--short", "HEAD", cwd=worktree), branch)
+        main = self.box.git("rev-parse", "origin/main", cwd=self.box.checkout)
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), main)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get", "remote.origin.pushurl", cwd=self.box.checkout)
+        key = pepfleet.key_file(7)
+        self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+        self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 "))
+        record = pepfleet.read_claim(7)
+        self.assertEqual({k: record[k] for k in ("issue", "branch", "worktree", "key", "holder")},
+                         {"issue": 7, "branch": branch, "worktree": str(worktree), "key": str(key),
+                          "holder": "claude/donor-dev"})
+        self.assertGreater(pepfleet.renew_file(7).stat().st_mtime, time.time() + pepfleet.RENEW_EVERY - 60)
+        self.assertIn(f"worktree: {worktree} on {branch}, from origin/main", text)
+        self.assertTrue(text.endswith("Run task #7 per the `task` skill"))
+
+    def test_no_argument_takes_the_next_task_with_the_machines_capabilities(self):
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next")[0]["query"], {"capabilities": "docker"})
+        self.assertEqual(self.broker.seen("POST", "/v1/donor/claims/42")[0]["query"], {})
+        self.assertEqual(self.broker.seen("GET", "/repos/acme/vinculum/issues/42"), [])
+        self.assertTrue(self.worktree(42, "make-the-thing-work").is_dir())
+
+    def test_without_docker_the_next_task_is_asked_with_no_capability(self):
+        os.unlink(self.box.root / "docker-up")
+        self.take()
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next")[0]["query"], {"capabilities": ""})
+
+    def test_a_feature_takes_its_next_task_and_claims_it_named(self):
+        text, failed = self.take(feature=900)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next")[0]["query"],
+                         {"capabilities": "docker", "feature": "900"})
+        self.assertEqual(self.broker.seen("POST", "/v1/donor/claims/42")[0]["query"], {"named": "true"})
+
+    def test_a_branch_an_earlier_attempt_pushed_wins(self):
+        sha = self.box.github_branch("42-earlier-attempt", {"work.txt": "half done\n"})
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        worktree = self.worktree(42, "earlier-attempt")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), sha)
+        self.assertEqual(self.box.git("symbolic-ref", "--short", "HEAD", cwd=worktree), "42-earlier-attempt")
+        self.assertIn("from origin/42-earlier-attempt", text)
+
+    def test_the_slug_is_the_dispatchers(self):
+        self.assertEqual(tools.slug("PEP: Ä tidy-up of the Dienste popup, which stays closed"),
+                         "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(tools.slug("!!!"), "task")
+        self.assertEqual(tools.slug("x" * 50), "x" * 40)
+
+    def test_a_refused_claim_is_the_brokers_message_and_makes_nothing(self):
+        self.broker.refuse[("POST", "/v1/donor/claims/7")] = (409, "#7 is blocked by #6")
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertEqual(text, "#7 is blocked by #6 (HTTP 409)")
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_no_free_task_is_the_brokers_message(self):
+        self.broker.next = None
+        text, failed = self.take()
+        self.assertTrue(failed)
+        self.assertIn("no fleet task is free and ready", text)
+        self.assertEqual(self.broker.seen("POST"), [])
+
+    def test_a_failure_after_the_claim_releases_it(self):
+        blocker = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        blocker.mkdir()
+        (blocker / "note").write_text("mine\n")
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("claimed #7, then failed", text)
+        self.assertIn("released the claim again", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.key_file(7).exists())
+
+    def test_a_push_url_of_the_checkout_beside_the_brokers_fails_the_take(self):
+        self.box.git("config", "remote.origin.pushurl", "git@example.com:acme/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("origin has the push URL git@example.com:acme/vinculum.git besides the broker's", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+
+    def test_a_claim_without_an_answer_says_it_may_have_landed(self):
+        real, timeouts = pepfleet.http, []
+
+        def http(method, url, *args, **kwargs):
+            if method == "POST" and "/v1/donor/claims/" in url:
+                timeouts.append(args[2])
+                raise socket.timeout("timed out")
+            return real(method, url, *args, **kwargs)
+
+        with mock.patch.object(pepfleet, "http", http):
+            text, failed = self.take()
+        self.assertTrue(failed)
+        self.assertIn("The claim of #42 may have landed all the same: take it again with issue 42", text)
+        self.assertGreater(timeouts[0], 300)
+
+    def test_an_issue_and_a_feature_together_are_refused(self):
+        text, failed = self.take(issue=7, feature=900)
+        self.assertEqual((text, failed), ("name an issue or a feature, not both", True))
+        self.assertEqual(self.broker.requests, [])
+
+
+class StatusReleaseTest(FleetCase):
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("docker")
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.record = pepfleet.read_claim(7)
+
+    def test_status_names_the_login_broker_and_claims(self):
+        text, failed = self.fleet.call("fleet_status", {})
+        self.assertFalse(failed)
+        lines = self.lines(text)
+        self.assertEqual(lines[0], f"you: {LOGIN} as donor-dev, a lender; naming an issue or a feature, a team "
+                                   "developer")
+        self.assertEqual(lines[1], f"broker: {self.broker.url}")
+        self.assertEqual(lines[2], f"checkout: {self.box.checkout}")
+        self.assertTrue(lines[3].startswith(f"#7 {self.record['branch']}: worktree {self.record['worktree']}, key "
+                                            f"{self.record['key']}, taken "))
+
+    def test_release_drops_the_claim_key_and_record_and_keeps_the_worktree(self):
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.key_file(7).exists())
+        self.assertFalse(Path(str(pepfleet.key_file(7)) + ".pub").exists())
+        self.assertTrue(Path(self.record["worktree"]).is_dir())
+        self.assertIn(f"the worktree {self.record['worktree']} stays", text)
+        self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
+
+    def test_release_of_a_claim_the_broker_no_longer_has_cleans_up(self):
+        self.broker.claims.discard(7)
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed)
+        self.assertIn("the broker holds no claim of yours on #7", text)
+        self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_a_failed_take_of_a_claim_held_before_keeps_it(self):
+        self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertTrue(failed)
+        self.assertIn("claimed #7 again, then failed", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).exists())
+
+    def test_a_release_in_another_session_ends_the_held_claim_token(self):
+        self.assertEqual(self.store.get("github", 7)["token"], "tok-7-1")
+        text, failed = tools.Fleet(server.TokenStore(), platform="darwin").call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        with self.assertRaisesRegex(pepfleet.FleetError, "no live claim of yours on #7"):
+            self.store.get("github", 7)
+
+    def test_release_the_broker_fails_keeps_the_record(self):
+        self.broker.refuse[("DELETE", "/v1/donor/claims/7")] = (502, "GitHub did not answer")
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertTrue(failed)
+        self.assertIn("The local record stays", text)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+
+
+if __name__ == "__main__":
+    unittest.main()

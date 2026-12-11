@@ -1,0 +1,9 @@
+{
+  "name": "pep-fleet",
+  "version": "0.1.0",
+  "description": "Take PEP fleet tasks on your own Mac: an MCP server that sets the machine up, checks its health, claims a task through the fleet's broker and makes its worktree, with git helpers that fetch with a read token and push through the broker",
+  "author": {
+    "name": "POLYPOINT"
+  },
+  "keywords": ["pep", "fleet", "tasks", "mcp"]
+}
