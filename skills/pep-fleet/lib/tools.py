@@ -595,9 +595,10 @@ class Fleet:
         record = pepfleet.read_claim(issue)
         try:
             answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
-            # The broker's message says who goes on with the issue: a fleet host, or a developer or a human.
+            # The broker's message names the issue and says who goes on with it: a fleet host, or a developer or a
+            # human.
             message = answer.get("message")
-            outcome = f"released #{issue}" + (f": {message}" if isinstance(message, str) and message else "")
+            outcome = message if isinstance(message, str) and message else f"released #{issue}"
         except BrokerError as error:
             if error.status not in (403, 409):
                 raise FleetError(f"the broker did not release #{issue}: {error}. The local record stays; try "

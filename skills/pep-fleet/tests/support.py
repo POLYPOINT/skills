@@ -206,7 +206,7 @@ class FakeBroker:
     branch and result fields did. max_bundle refuses a larger push as lend-broker does, with its answer and then a
     reset connection; drop_push closes a push's connection without an answer."""
 
-    RELEASED = "released #{n}: a fleet host takes the task over from its checkpoint"
+    RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
 
     def __init__(self, box: Sandbox):
         self.box = box

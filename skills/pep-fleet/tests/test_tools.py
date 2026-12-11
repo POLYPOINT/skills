@@ -351,7 +351,7 @@ class StatusReleaseTest(FleetCase):
         self.assertFalse(pepfleet.key_file(7).exists())
         self.assertFalse(Path(str(pepfleet.key_file(7)) + ".pub").exists())
         self.assertTrue(Path(self.record["worktree"]).is_dir())
-        self.assertEqual(self.lines(text)[0], "released #7: " + self.broker.RELEASED.format(n=7))
+        self.assertEqual(self.lines(text)[0], self.broker.RELEASED.format(n=7))
         self.assertIn(f"the worktree {self.record['worktree']} stays", text)
         self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
 
