@@ -13,16 +13,12 @@ import shlex
 import sys
 
 
-def export_line(root: str) -> str:
-    return f'export PATH={shlex.quote(os.path.join(root, "shims"))}:"$PATH"\n'
-
-
 def main() -> None:
     target = os.environ.get("CLAUDE_ENV_FILE")
     if not target:
         return
     root = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    line = export_line(root)
+    line = f'export PATH={shlex.quote(os.path.join(root, "shims"))}:"$PATH"\n'
     try:
         with open(target) as stream:
             text = stream.read()
