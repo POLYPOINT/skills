@@ -534,9 +534,10 @@ class Fleet:
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
         # The broker pushes the claim's branch only, so a global push.followTags would fail every push on a tag.
         git(worktree, "config", "--worktree", "push.followTags", "false")
-        # git-lfs's pre-push hook uploads to lfs.pushurl, ahead of lfs.url, through that URL's standalone agent,
-        # which sends nothing: git-remote-pepfleet carries the objects to the broker. The .invalid host never
-        # resolves (RFC 2606), so a push the agent misses uploads nowhere, and downloads keep lfs.url. Without
+        # git-lfs's pre-push hook uploads to lfs.pushurl, ahead of lfs.url and origin's URL, through that URL's
+        # standalone agent, which sends nothing: git-remote-pepfleet carries the objects to the broker. The .invalid
+        # host never resolves (RFC 2606), so a push the agent misses uploads nowhere, and downloads keep the
+        # checkout's endpoint: lfs.url, or in a clone over SSH the one git-lfs derives from origin. Without
         # concurrent=false git-lfs starts one agent per transfer slot, eight by default. With no LFS server to ask,
         # git-lfs would refuse a pointer whose object is not local even when GitHub has it; the broker checks that.
         lfs = f"https://pep-fleet.invalid/{issue}"

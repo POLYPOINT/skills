@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from tests.support import BIN, FleetCase, ServerProcess, pepfleet, tools
+from tests.support import BIN, REPOSITORY, FleetCase, ServerProcess, pepfleet, tools
 
 GIT_LFS = pepfleet.which("git-lfs", tools.brew_bins())
 # A screenshot's size, with the bytes a multipart body must carry as they are.
@@ -213,13 +213,16 @@ class RemoteHelperTest(FleetCase):
         self.assertEqual((self.broker.pushes[0]["content_type"], self.broker.pushes[0]["lfs"]),
                          ("application/octet-stream", None))
 
-    @unittest.skipIf(GIT_LFS is None, "git-lfs is not installed")
-    def test_a_real_push_runs_the_agent_and_uploads_nothing_with_the_read_token(self):
+    def real_lfs(self):
         os.symlink(os.path.realpath(GIT_LFS), self.box.root / "real" / "git-lfs")
         os.symlink("/bin/sh", self.box.root / "real" / "sh")  # git-lfs starts a custom transfer agent through sh
+        self.box.git("lfs", "install", "--local", cwd=self.box.checkout)
+
+    @unittest.skipIf(GIT_LFS is None, "git-lfs is not installed")
+    def test_a_real_push_runs_the_agent_and_uploads_nothing_with_the_read_token(self):
         read = f"{self.broker.url}/lfs-read/info/lfs"
         self.box.git("config", "lfs.url", read, cwd=self.box.checkout)
-        self.box.git("lfs", "install", "--local", cwd=self.box.checkout)
+        self.real_lfs()
         (self.worktree / ".gitattributes").write_text("*.png filter=lfs diff=lfs merge=lfs -text\n")
         (self.worktree / "shot.png").write_bytes(SHOT)
         # A pointer whose object only GitHub has: git-lfs lets it through, and the broker checks it.
@@ -234,6 +237,27 @@ class RemoteHelperTest(FleetCase):
                          [])
         # Downloads keep the checkout's lfs.url, the read token's.
         self.assertIn(f"Endpoint={read} ", self.box.git("lfs", "env", cwd=self.worktree))
+
+    @unittest.skipIf(GIT_LFS is None, "git-lfs is not installed")
+    def test_a_real_push_from_a_clone_over_ssh_sends_its_objects_to_the_broker_and_none_over_ssh(self):
+        # The developer's own clone, which fleet_setup gives no lfs.url; its ssh here logs and fails.
+        log, ssh = self.box.root / "ssh.log", self.box.root / "ssh"
+        ssh.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\nexit 1\n')
+        ssh.chmod(0o755)
+        self.box.git("remote", "set-url", "origin", f"git@github.com:{REPOSITORY}.git", cwd=self.box.checkout)
+        self.box.git("config", "core.sshCommand", str(ssh), cwd=self.box.checkout)
+        self.real_lfs()
+        (self.worktree / ".gitattributes").write_text("*.png filter=lfs diff=lfs merge=lfs -text\n")
+        (self.worktree / "shot.png").write_bytes(SHOT)
+        self.box.git("add", ".gitattributes", "shot.png", cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", "a screenshot", cwd=self.worktree)
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.broker.pushes[0]["lfs"], {hashlib.sha256(SHOT).hexdigest(): SHOT})
+        self.assertNotIn("git-lfs", log.read_text() if log.exists() else "")
+        # Downloads keep the endpoint git-lfs derives from the SSH origin.
+        self.assertIn(f"Endpoint=https://github.com/{REPOSITORY}.git/info/lfs ",
+                      self.box.git("lfs", "env", cwd=self.worktree))
 
     def test_the_main_checkout_still_pushes_to_its_url(self):
         url = self.box.git("remote", "get-url", "--push", "origin", cwd=self.box.checkout)
