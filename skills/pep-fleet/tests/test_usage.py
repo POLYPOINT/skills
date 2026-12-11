@@ -329,12 +329,14 @@ class WindowTest(UsageCase):
             self.assertEqual(stamp(usage.lease_end(line, 7, now)), end, line)
 
     def test_writers_in_several_processes_lose_no_window(self):
+        until = self.claimed + 4 * 3600
         script = ("import sys; sys.path.insert(0, sys.argv[1]); import usage\n"
                   "for issue in range(int(sys.argv[2]), int(sys.argv[2]) + 10):\n"
-                  "    usage.keep(issue, sys.argv[3], None, '/w')\n")
-        writers = [subprocess.Popen([sys.executable, "-c", script, str(LIB), str(start), self.claimed_at])
+                  "    usage.keep(issue, sys.argv[3], float(sys.argv[4]), '/w')\n")
+        writers = [subprocess.Popen([sys.executable, "-c", script, str(LIB), str(start), self.claimed_at, str(until)])
                    for start in (100, 200, 300, 400)]
-        threads = [threading.Thread(target=usage.keep, args=(issue, self.claimed_at)) for issue in range(500, 510)]
+        threads = [threading.Thread(target=usage.keep, args=(issue, self.claimed_at, until))
+                   for issue in range(500, 510)]
         for thread in threads:
             thread.start()
         for thread in threads:

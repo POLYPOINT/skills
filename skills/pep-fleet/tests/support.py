@@ -212,7 +212,8 @@ class FakeBroker:
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
         self.claims = set()
         # The broker's claim windows: per issue the claimed_at of each, the live claim's last. claimed_at names the
-        # next window's start, now when None; windows False answers claimed_at null, as before the broker kept them.
+        # next window's start, now when None; keeps_windows False answers claimed_at null, as before the broker kept
+        # them.
         self.windows = {}
         self.claimed_at = None
         self.keeps_windows = True

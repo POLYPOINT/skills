@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 import pepfleet
-from pepfleet import BrokerError, FleetError
+from pepfleet import BrokerError, FleetError, parse_time
 
 # claim.py's LEASE: no claim or renew writes a lease that ends later.
 LEASE = 4 * 3600
@@ -125,7 +125,7 @@ def _messages(path: Path, start: float, end: float, seen: set):
         if not isinstance(usage, dict) or not isinstance(model, str) or not MODEL.fullmatch(model):
             continue
         try:
-            at = pepfleet.parse_time(entry.get("timestamp"))
+            at = parse_time(entry.get("timestamp"))
         except ValueError:
             continue
         if not start <= at <= end:
@@ -168,16 +168,12 @@ def _lock(name: str):
         os.close(fd)
 
 
-def _at(text: str) -> float:
-    return pepfleet.parse_time(text)
-
-
 def _readable(window) -> bool:
     if not isinstance(window, dict) or not isinstance(window.get("issue"), int):
         return False
     try:
-        _at(window.get("claimed_at"))
-        _at(window.get("until"))
+        parse_time(window.get("claimed_at"))
+        parse_time(window.get("until"))
     except ValueError:
         return False
     return True
@@ -199,7 +195,7 @@ def _change(edit) -> None:
         found = windows()
         edit(found)
         old = time.time() - KEEP_SECONDS
-        kept = [window for window in found if not (_settled(window) and _at(window["until"]) < old)]
+        kept = [window for window in found if not (_settled(window) and parse_time(window["until"]) < old)]
         pepfleet.write_json(_state(), {"windows": kept})
 
 
@@ -207,7 +203,7 @@ def started_at(answer) -> str | None:
     """The claimed_at a claim answer or a claim record names; None where the broker keeps no window."""
     value = answer.get("claimed_at") if isinstance(answer, dict) else None
     try:
-        _at(value)
+        parse_time(value)
     except ValueError:
         return None
     return value
@@ -217,24 +213,23 @@ def lease_end(message, issue: int, now: float) -> float:
     """The lease's end that claim.py's line names, as the broker reads it; LEASE from now for a line naming none."""
     match = LEASE_LINE.match(message) if isinstance(message, str) else None
     if match and match[1] == str(issue):
-        return _at(match[2])
+        return parse_time(match[2])
     return now + LEASE
 
 
-def claimed(issue: int, answer: dict, worktree: str | None = None, now: float | None = None) -> str | None:
+def claimed(issue: int, answer: dict, worktree: str | None = None) -> str | None:
     """Keep the window that a claim or renew answer names, until the lease's end its message names; its
     claimed_at."""
     claimed_at = started_at(answer)
     if claimed_at is not None:
-        keep(issue, claimed_at, lease_end(answer.get("message"), issue, time.time() if now is None else now),
-             worktree)
+        keep(issue, claimed_at, lease_end(answer.get("message"), issue, time.time()), worktree)
     return claimed_at
 
 
-def keep(issue: int, claimed_at: str, until: float | None = None, worktree: str | None = None) -> None:
-    """Note a window, with its end and its worktree when given. A window the issue began earlier ended by the time
+def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None) -> None:
+    """Note a window with its end, and its worktree when given. A window the issue began earlier ended by the time
     this one began, since the broker begins one only after the last one's release or lapse."""
-    begun = _at(claimed_at)
+    begun = parse_time(claimed_at)
 
     def edit(found: list) -> None:
         window = None
@@ -243,26 +238,23 @@ def keep(issue: int, claimed_at: str, until: float | None = None, worktree: str 
                 continue
             if other["claimed_at"] == claimed_at:
                 window = other
-            elif _at(other["claimed_at"]) < begun < _at(other["until"]):
+            elif parse_time(other["claimed_at"]) < begun < parse_time(other["until"]):
                 other["until"] = claimed_at
         if window is None:
-            window = {"issue": issue, "claimed_at": claimed_at, "worktree": None,
-                      "until": pepfleet.stamp(begun + LEASE), "reported_until": None, "reported_at": None,
-                      "refused": None, "error": None}
+            window = {"issue": issue, "claimed_at": claimed_at, "worktree": None, "until": None,
+                      "reported_until": None, "reported_at": None, "refused": None, "error": None}
             found.append(window)
-        if until is not None:
-            window["until"] = pepfleet.stamp(until)
+        window["until"] = pepfleet.stamp(until)
         if worktree:
             window["worktree"] = str(worktree)
 
     _change(edit)
 
 
-def pending(now: float | None = None) -> list:
+def pending() -> list:
     """The windows that ended without a report the broker took or refused."""
-    now = time.time() if now is None else now
-    return [window for window in windows()
-            if _at(window["until"]) <= now and not _settled(window)]
+    now = time.time()
+    return [window for window in windows() if parse_time(window["until"]) <= now and not _settled(window)]
 
 
 # --- the reports -----------------------------------------------------------------------------------------------
@@ -280,7 +272,7 @@ def report(issue: int, claimed_at: str) -> str:
         until = window["until"]
         if window.get("reported_until") == until:
             return f"reported already, up to {until}"
-        body = {"claimed_at": claimed_at, **tally(window.get("worktree"), _at(claimed_at), _at(until))}
+        body = {"claimed_at": claimed_at, **tally(window.get("worktree"), parse_time(claimed_at), parse_time(until))}
         try:
             pepfleet.request("POST", f"/v1/donor/claims/{issue}/usage", body=json.dumps(body).encode(),
                              content_type="application/json", timeout=REPORT_SECONDS)
@@ -324,8 +316,8 @@ def _told(body: dict) -> str:
             f"{body['last_message_at']} on {', '.join(body['models'])}")
 
 
-def report_ended(now: float | None = None) -> list:
+def report_ended() -> list:
     """Report every window that ended without a report: a claim whose lease lapsed, or a report that failed. A line
     for each."""
     return [f"#{window['issue']} from {window['claimed_at']}: {report(window['issue'], window['claimed_at'])}"
-            for window in pending(now)]
+            for window in pending()]
