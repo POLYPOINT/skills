@@ -82,13 +82,6 @@ elif name in ("claude", "codex"):
 '''
 
 
-def write_fake(directory: Path, name: str, root: Path) -> Path:
-    path = directory / name
-    path.write_text(FAKE.format(python=sys.executable, root=str(root)))
-    path.chmod(0o755)
-    return path
-
-
 class Sandbox:
     def __init__(self):
         # Short and under /tmp: a Unix socket's path has room for 104 bytes on macOS.
@@ -125,7 +118,9 @@ class Sandbox:
 
     def fake(self, *names: str, directory: Path | None = None) -> None:
         for name in names:
-            write_fake(directory or self.fakes, name, self.root)
+            path = (directory or self.fakes) / name
+            path.write_text(FAKE.format(python=sys.executable, root=str(self.root)))
+            path.chmod(0o755)
 
     def calls(self) -> list:
         try:

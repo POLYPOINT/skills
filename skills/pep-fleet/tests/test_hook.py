@@ -1,7 +1,6 @@
 """hooks/claim-renew.py: a tool call in a claim's worktree renews the claim through the broker when it is due."""
 
 import json
-import os
 import subprocess
 import sys
 import time

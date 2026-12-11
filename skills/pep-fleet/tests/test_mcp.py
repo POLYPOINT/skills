@@ -1,17 +1,12 @@
 """The MCP server as Claude Code runs it: the handshake, the tool list and calls, and the token socket."""
 
-import json
 import os
 import stat
 import subprocess
 import sys
 import unittest
 
-from tests.support import BIN, LIB, FleetCase, ServerProcess
-
-sys.path.insert(0, str(LIB))
-
-import pepfleet  # noqa: E402
+from tests.support import BIN, FleetCase, ServerProcess, pepfleet
 
 
 class ServerTest(FleetCase):

@@ -11,6 +11,7 @@ A refusal (the claim is no longer this person's, or its issue stopped the work) 
 session once. The hook never blocks a tool call: it exits 0 whatever happens.
 """
 
+import fcntl
 import json
 import os
 import sys
@@ -18,16 +19,16 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
+import pepfleet  # noqa: E402
+
 RETRY = 10 * 60
 TIMEOUT = 20
 REFUSED = ("The broker refused to renew the claim on #{issue}: {why}. Before you go on, read \"When the claim is "
            "taken\" and \"Exit codes\" in the checkout's _fleet/skills/planning/claims.md.")
 
 
-def renew(pepfleet, record: dict, now: float):
+def renew(record: dict, now: float):
     """Renew the claim when due; the text for the session when the broker refused it."""
-    import fcntl
-
     issue = record["issue"]
     path = pepfleet.renew_file(issue)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -60,12 +61,10 @@ def main(stream) -> None:
     cwd = event.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         return
-    import pepfleet
-
     record = pepfleet.claim_for(cwd)
     if record is None or record.get("stopped"):
         return
-    text = renew(pepfleet, record, time.time())
+    text = renew(record, time.time())
     if text:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
 

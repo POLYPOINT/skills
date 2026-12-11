@@ -119,8 +119,14 @@ def git(directory: Path, *args: str, timeout: float = GIT_SECONDS, check: bool =
     return result
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def branch_of(directory: Path) -> str:
+    """The branch checked out in directory, "" for a detached HEAD."""
+    return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
+
+
+def tracked_changes(directory: Path):
+    """git status of the tracked files, without taking the index lock."""
+    return git(directory, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
 
 
 class Fleet:
@@ -384,8 +390,8 @@ class Fleet:
     def _clean(checkout: Path) -> tuple:
         if not (checkout / ".git").exists():
             return False, f"no checkout at {checkout}: run fleet_setup"
-        branch = git(checkout, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
-        status = git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
+        branch = branch_of(checkout)
+        status = tracked_changes(checkout)
         head = git(checkout, "rev-parse", "HEAD", check=False).stdout.strip()
         main = git(checkout, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()
         if status.returncode:
@@ -443,8 +449,7 @@ class Fleet:
         self._fast_forward(checkout)
         branch, start, worktree = plan_worktree(checkout, issue, title)
         if worktree.exists():
-            on = git(worktree, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
-            if on != branch:
+            if branch_of(worktree) != branch:
                 raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
                                  "again")
             start = "the worktree an earlier take left"
@@ -464,7 +469,8 @@ class Fleet:
                 raise FleetError(f"no SSH key: {failure(result)}")
         pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
                               "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
-                              "taken_at": _now(), "holder": claimed.get("holder")})
+                              "taken_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              "holder": claimed.get("holder")})
         pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
         return "\n".join([
             f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
@@ -488,7 +494,7 @@ class Fleet:
                                         headers=headers, timeout=30, proxies=True)
         except (OSError, ValueError) as error:
             raise FleetError(f"GitHub did not answer for #{issue}: {error}") from None
-        answer = pepfleet._json(raw)
+        answer = pepfleet.json_or_none(raw)
         if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("title"), str):
             raise FleetError(f"GitHub answered HTTP {status} for #{issue}")
         return answer["title"], answer.get("html_url")
@@ -496,9 +502,8 @@ class Fleet:
     @staticmethod
     def _fast_forward(checkout: Path) -> None:
         """Move a clean main of the checkout to the origin/main just fetched, so fleet_health stays green."""
-        branch = git(checkout, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
-        dirty = git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
-        if branch == "main" and dirty.returncode == 0 and not dirty.stdout.strip():
+        dirty = tracked_changes(checkout)
+        if branch_of(checkout) == "main" and dirty.returncode == 0 and not dirty.stdout.strip():
             git(checkout, "merge", "--ff-only", "--quiet", "origin/main", check=False)
 
     # --- fleet_status and fleet_release ------------------------------------------------------------------------

@@ -23,7 +23,6 @@ import re
 import shutil
 import socket
 import subprocess
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -131,7 +130,7 @@ def write_claim(record: dict) -> None:
 
 def claims() -> list:
     records = []
-    for path in sorted((state_dir() / "claims").glob("*.json")):
+    for path in (state_dir() / "claims").glob("*.json"):
         record = read_json(path)
         if isinstance(record, dict) and isinstance(record.get("issue"), int):
             records.append(record)
@@ -188,7 +187,7 @@ def which(command: str, extra_path=()) -> str | None:
     return shutil.which(command, path=tool_env(extra_path)["PATH"])
 
 
-def run(argv, cwd=None, timeout=None, extra_path=(), extra_env=None, stdin=None) -> subprocess.CompletedProcess:
+def run(argv, cwd=None, timeout=None, extra_path=(), extra_env=None) -> subprocess.CompletedProcess:
     """Run a command and capture its output. A missing command exits 127, a timeout 124. The command runs in a
     session of its own, so an installer that wants a password fails instead of prompting on the terminal of the
     Claude Code session."""
@@ -198,8 +197,7 @@ def run(argv, cwd=None, timeout=None, extra_path=(), extra_env=None, stdin=None)
         return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]} is not installed")
     try:
         return subprocess.run([executable, *argv[1:]], cwd=cwd, env=env, timeout=timeout, capture_output=True,
-                              text=True, errors="replace", start_new_session=True,
-                              input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+                              text=True, errors="replace", start_new_session=True, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, 124, "", f"{argv[0]} ran past {timeout} s")
     except OSError as error:
@@ -291,7 +289,7 @@ def http(method: str, url: str, body: bytes | None = None, headers=None, timeout
             return error.code, error.read()
 
 
-def _json(raw: bytes):
+def json_or_none(raw: bytes):
     try:
         return json.loads(raw.decode("utf-8") or "null")
     except (UnicodeDecodeError, ValueError):
@@ -304,7 +302,7 @@ def whoami_at(base: str):
         status, raw = http("GET", base + "/v1/donor/whoami", timeout=PROBE_SECONDS)
     except (OSError, ValueError):
         return None
-    answer = _json(raw)
+    answer = json_or_none(raw)
     if status == 200 and isinstance(answer, dict) and isinstance(answer.get("login"), str):
         return answer
     if isinstance(answer, dict) and isinstance(answer.get("error"), str):
@@ -388,7 +386,7 @@ def request(method: str, path: str, query=None, body: bytes | None = None, conte
             raise FleetError(f"the broker at {base} does not answer: {error.reason}") from None
         except OSError as error:
             raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
-    answer = _json(raw)
+    answer = json_or_none(raw)
     if not 200 <= status < 300:
         if isinstance(answer, dict) and isinstance(answer.get("error"), str):
             raise BrokerError(status, answer["error"])
@@ -433,7 +431,7 @@ def ask_token(kind: str, issue: int | None = None) -> dict:
                 connection.settimeout(TOKEN_SECONDS)
                 connection.connect(str(path))
                 connection.sendall(line)
-                answer = _json(_read_line(connection))
+                answer = json_or_none(_read_line(connection))
         except OSError:
             continue
         if not isinstance(answer, dict):

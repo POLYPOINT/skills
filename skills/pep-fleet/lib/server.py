@@ -158,9 +158,9 @@ class Server:
     """The MCP side: initialize, ping, tools/list and tools/call. A tool runs in a thread of its own, one at a time,
     so a ping is answered while a clone runs."""
 
-    def __init__(self, fleet: tools.Fleet, out=None):
+    def __init__(self, fleet: tools.Fleet):
         self.fleet = fleet
-        self.out = out or sys.stdout.buffer
+        self.out = sys.stdout.buffer
         self._write = threading.Lock()
         self._tool = threading.Lock()
 
@@ -170,8 +170,8 @@ class Server:
             self.out.write(data)
             self.out.flush()
 
-    def serve(self, stream=None) -> None:
-        for line in stream or sys.stdin.buffer:
+    def serve(self) -> None:
+        for line in sys.stdin.buffer:
             line = line.strip()
             if not line:
                 continue
