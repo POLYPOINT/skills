@@ -25,14 +25,12 @@ Restart Claude Code, then ask it to run `fleet_setup`.
 
 A SessionStart hook puts the plugin's `shims/` ahead of PATH for the session's Bash commands, and a PostToolUse hook renews the lease of the claim whose worktree the session works in.
 
-A PostToolUse hook renews the lease of the claim whose worktree the session works in.
-
 ## Tokens and git
 
 The broker mints every token; the MCP server keeps them in memory and hands them out over a socket only you can open. Nothing is written to disk.
 
-- `git-credential-pepfleet` gives git a read-only token for github.com, for clones and fetches.
-- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>`, or `git push origin HEAD` on the branch, sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces. A refused push says the broker's reason, a bundle over its size limit included.
+- `git-credential-pepfleet` gives git a read-only token for github.com, for clones and fetches. `fleet_setup` sets it and the LFS URL in a checkout cloned over HTTPS, the one it clones included. A checkout you cloned over SSH keeps your own GitHub credentials for git and LFS; its task worktrees push through the broker all the same.
+- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>`, or `git push origin HEAD` on the branch, sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces. The broker pushes the claim's branch and no tag, so the worktree turns `push.followTags` off. A refused push says the broker's reason, a bundle over its size limit included.
 - `shims/gh` runs gh with the claim's token in a claim's worktree, so the PR and issue calls act as the fleet App and never with your saved gh login. Without the token it exits 1 and gh does not run. A `GH_TOKEN` you set, and any directory outside a claim's worktree, get gh unchanged.
 - `pep-fleet-token github [--issue <n>]` and `pep-fleet-token ado` print a token, for `GH_TOKEN` and the like.
 
