@@ -64,6 +64,35 @@ class RemoteHelperTest(FleetCase):
         self.assertEqual(self.broker.pushes[1]["prerequisites"], [first])
         self.assertEqual(self.github(self.ref), second)
 
+    def advance_main(self):
+        """A second commit on GitHub's main, and the worktree's branch moved to it untouched; (old, new) main."""
+        seed = self.box.root / "seed"
+        (seed / "later.txt").write_text("later\n")
+        self.box.git("add", "later.txt", cwd=seed)
+        self.box.git("commit", "-q", "-m", "later", cwd=seed)
+        self.box.git("-C", str(self.box.github), "fetch", "-q", str(seed), "refs/heads/main:refs/heads/main")
+        self.box.git("fetch", "-q", "origin", cwd=self.worktree)
+        self.box.git("reset", "-q", "--hard", "origin/main", cwd=self.worktree)
+        return self.main, self.box.git("rev-parse", "origin/main", cwd=self.worktree)
+
+    def test_an_untouched_branch_at_mains_tip_goes_as_that_commit_alone(self):
+        old, tip = self.advance_main()
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        push = self.broker.pushes[0]
+        self.assertEqual(push["heads"], [[tip, self.ref]])
+        self.assertEqual(push["prerequisites"], [old])
+        self.assertEqual(self.github(self.ref), tip)
+
+    def test_a_global_follow_tags_pushes_the_branch_without_its_tags(self):
+        _, tip = self.advance_main()
+        self.box.git("tag", "-a", "-m", "baseline", "baseline", tip, cwd=self.worktree)
+        self.box.git("config", "--global", "push.followTags", "true", cwd=self.worktree)
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.broker.pushes), 1)
+        self.assertEqual(self.github(self.ref), tip)
+
     def test_force_with_lease_sends_the_lease(self):
         first = self.commit("first")
         self.assertEqual(self.push("origin", self.branch).returncode, 0)

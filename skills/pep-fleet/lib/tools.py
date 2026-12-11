@@ -485,6 +485,8 @@ class Fleet:
         made["worktree"] = worktree
         git(checkout, "config", "extensions.worktreeConfig", "true")
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
+        # The broker pushes the claim's branch only, so a global push.followTags would fail every push on a tag.
+        git(worktree, "config", "--worktree", "push.followTags", "false")
         # git pushes to every push URL, and the checkout's or the global config's add to the worktree's.
         others = [value for value in git(worktree, "config", "--get-all", "remote.origin.pushurl").stdout.split()
                   if value != f"pepfleet::{issue}"]
