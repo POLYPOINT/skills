@@ -133,7 +133,8 @@ class SetupTest(FleetCase):
         self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
         self.box.docker_up()
         self.box.clone()
-        for origin in ("git@github.com:acme/vinculum.git", "ssh://git@github.com/Acme/Vinculum", "git@github.com:acme/vinculum/"):
+        for origin in ("git@github.com:acme/vinculum.git", "ssh://git@github.com/Acme/Vinculum",
+                       "git@github.com:acme/vinculum/"):
             self.box.git("remote", "set-url", "origin", origin, cwd=self.box.checkout)
             lines, failed = self.setup_lines()
             self.assertFalse(failed, lines)

@@ -109,6 +109,11 @@ def plan_worktree(checkout: Path, issue: int, title: str) -> tuple:
     return branch, start, checkout.parent / f"work-{issue}-{directory}"
 
 
+def a(noun) -> str:
+    """The noun with its indefinite article: a lender, an operator."""
+    return f"{'an' if str(noun)[:1].lower() in 'aeiou' else 'a'} {noun}"
+
+
 def brew_bins() -> tuple:
     """Homebrew's bin directories on this machine, for a server whose PATH lacks them."""
     return tuple(os.path.dirname(path) for path in BREW_PATHS if os.path.isdir(os.path.dirname(path)))
@@ -332,7 +337,7 @@ class Fleet:
         whoami, why = None, None
         try:
             whoami = pepfleet.request("GET", "/v1/donor/whoami")
-            broker = (True, f"{pepfleet.broker_url()} knows you as {whoami.get('login')}, a {whoami.get('kind')}")
+            broker = (True, f"{pepfleet.broker_url()} knows you as {whoami.get('login')}, {a(whoami.get('kind'))}")
         except FleetError as error:
             why = str(error)
             broker = (False, why)
@@ -548,8 +553,8 @@ class Fleet:
         lines = []
         try:
             who = pepfleet.request("GET", "/v1/donor/whoami")
-            lines.append(f"you: {who.get('login')} as {who.get('host')}, a {who.get('kind')}; naming an issue or "
-                         f"a feature, a {who.get('named_kind')}")
+            lines.append(f"you: {who.get('login')} as {who.get('host')}, {a(who.get('kind'))}; naming an issue or "
+                         f"a feature, {a(who.get('named_kind'))}")
             lines.append(f"broker: {pepfleet.broker_url()}")
         except FleetError as error:
             lines.append(f"broker: not reached: {error}")
