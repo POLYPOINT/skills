@@ -109,17 +109,17 @@ class Helper:
         exclude = []
         for candidate in (remote.get(ref), remote.get("refs/heads/main"),
                           git("rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()):
-            if candidate and candidate not in exclude and candidate != sha and \
+            if candidate and candidate not in exclude and \
                     git("cat-file", "-e", f"{candidate}^{{commit}}", check=False).returncode == 0:
                 exclude.append(candidate)
+        if sha in exclude:
+            # GitHub has the tip already, as for a new branch at main's tip: the commit itself goes. Leaving the
+            # tip out instead would bundle the whole history, which the broker refuses.
+            exclude = git("rev-parse", f"{sha}^@").stdout.split()
         handle, path = tempfile.mkstemp(prefix="pep-fleet-", suffix=".bundle")
         os.close(handle)
         try:
             made = git("bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in exclude], check=False)
-            if made.returncode:
-                # GitHub has every commit already, as for a new branch at main's tip: the commit itself goes.
-                parents = git("rev-parse", f"{sha}^@").stdout.split()
-                made = git("bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in parents], check=False)
             if made.returncode:
                 raise FleetError(f"no bundle of {ref}: {pepfleet.failure(made)}")
             with open(path, "rb") as stream:
