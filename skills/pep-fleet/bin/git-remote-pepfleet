@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""git remote helper for push URLs `pepfleet::<n>`: pushes the branch of claim <n> through the broker.
+
+fleet_take_task sets a task worktree's push URL to pepfleet::<n>, so `git push origin <n>-<slug>` runs this helper
+with the address <n>. It speaks git's remote-helper protocol with the capabilities `push` and `option`:
+
+- `list for-push` lists GitHub's main and the issue's branches with the broker's read token, through ls-remote and
+  the pepfleet credential helper. git checks fast-forwards and leases against this list.
+- `push <src>:<dst>` takes refs/heads/<n>-<slug> only, pushed as itself. The helper bundles that one ref without
+  what GitHub has (its tip of the branch and main) and POSTs the bundle to the broker, which pushes it with the
+  fleet App. `option cas <ref>:<sha>`, from --force-with-lease, becomes the broker's lease, which a force needs.
+
+The read token never pushes.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+import pepfleet  # noqa: E402
+
+PUSH_SECONDS = 600
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"'}
+
+
+class HelperError(Exception):
+    pass
+
+
+def unquote(text: str) -> str:
+    """A value as git's quote_c_style wrote it."""
+    if not (len(text) >= 2 and text[0] == text[-1] == '"'):
+        return text
+    raw, out, i = text[1:-1], bytearray(), 0
+    while i < len(raw):
+        char = raw[i]
+        if char == "\\" and i + 1 < len(raw):
+            following = raw[i + 1]
+            if following in "0123" and re.fullmatch(r"[0-7]{3}", raw[i + 1:i + 4]):
+                out.append(int(raw[i + 1:i + 4], 8))
+                i += 4
+                continue
+            out += _ESCAPES.get(following, following).encode()
+            i += 2
+            continue
+        out += char.encode()
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    result = pepfleet.run(["git", *args], timeout=PUSH_SECONDS)
+    if check and result.returncode:
+        raise HelperError(pepfleet.failure(result))
+    return result
+
+
+class Helper:
+    def __init__(self, issue: int):
+        self.issue = issue
+        self.cas = {}
+        self.dry_run = False
+        self.remote = None
+
+    def option(self, name: str, value: str) -> str:
+        if name == "cas":
+            ref, _, sha = unquote(value).rpartition(":")
+            if not ref:
+                return "error cas takes <ref>:<sha>"
+            self.cas[ref] = sha
+            return "ok"
+        if name == "dry-run":
+            self.dry_run = value == "true"
+            return "ok"
+        if name in ("verbosity", "progress", "force"):
+            return "ok"
+        return "unsupported"
+
+    def list_remote(self) -> dict:
+        """GitHub's main and the issue's branches, {ref: sha}."""
+        url = pepfleet.repository_url(pepfleet.ask_token("github")["repository"])
+        base = pepfleet.git_base()
+        listed = git("-c", f"credential.{base}.helper=", "-c", f"credential.{base}.helper=pepfleet",
+                     "ls-remote", "--heads", url, "refs/heads/main", f"refs/heads/{self.issue}-*")
+        remote = {}
+        for line in listed.stdout.splitlines():
+            sha, _, ref = line.partition("\t")
+            if SHA.fullmatch(sha) and ref:
+                remote[ref] = sha
+        return remote
+
+    def push(self, spec: str) -> str:
+        source, _, target = spec.lstrip("+").partition(":")
+        try:
+            self._push(source, target)
+            return f"ok {target}"
+        except (HelperError, pepfleet.FleetError) as error:
+            return f"error {target} {' '.join(str(error).split())}"
+
+    def _push(self, source: str, target: str) -> None:
+        prefix = f"refs/heads/{self.issue}-"
+        if not source:
+            raise HelperError("the broker deletes no branch")
+        if source != target:
+            raise HelperError(f"push the branch as itself, {prefix}<slug>, not {source} to {target}")
+        slug = target[len(prefix):] if target.startswith(prefix) else None
+        if slug is None or not SLUG.fullmatch(slug) or len(slug) > 100:
+            raise HelperError(f"the broker pushes the claim's branch {prefix}<slug> only, the slug lower-case words "
+                              "joined by dashes")
+        sha = git("rev-parse", "--verify", "-q", f"{source}^{{commit}}").stdout.strip()
+        lease = self.cas.get(target) or None
+        if lease is not None and not SHA.fullmatch(lease):
+            raise HelperError(f"the lease {lease} is no commit id")
+        if lease is not None and set(lease) == {"0"}:
+            lease = None  # "the branch must not exist": git checked that against the list already
+        if self.dry_run:
+            return
+        remote = self.remote if self.remote is not None else self.list_remote()
+        bundle = self._bundle(target, sha, remote)
+        try:
+            with open(bundle, "rb") as stream:
+                body = stream.read()
+        finally:
+            os.unlink(bundle)
+        answer = pepfleet.request("POST", "/v1/donor/push", {"issue": self.issue, "lease": lease}, body=body,
+                                  content_type="application/octet-stream", timeout=PUSH_SECONDS)
+        print(f"pep-fleet: the broker pushed {answer.get('branch') or target} at {str(answer.get('sha'))[:9]}"
+              f" ({answer.get('result') or 'pushed'})", file=sys.stderr, flush=True)
+
+    def _bundle(self, ref: str, sha: str, remote: dict) -> str:
+        """A bundle file of ref alone, without the commits GitHub has."""
+        exclude = []
+        for candidate in (remote.get(ref), remote.get("refs/heads/main"),
+                          git("rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()):
+            if candidate and candidate not in exclude and candidate != sha and \
+                    git("cat-file", "-e", f"{candidate}^{{commit}}", check=False).returncode == 0:
+                exclude.append(candidate)
+        handle, path = tempfile.mkstemp(prefix="pep-fleet-", suffix=".bundle")
+        os.close(handle)
+        made = git("bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in exclude], check=False)
+        if made.returncode:
+            # GitHub has every commit already, as for a new branch at main's tip: the commit itself goes.
+            parents = git("rev-parse", f"{sha}^@").stdout.split()
+            made = git("bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in parents], check=False)
+        if made.returncode:
+            os.unlink(path)
+            raise HelperError(f"no bundle of {ref}: {pepfleet.failure(made)}")
+        return path
+
+
+def main(argv) -> int:
+    if len(argv) < 3 or not argv[2].isdigit() or int(argv[2]) < 1:
+        print("pep-fleet: the push URL is pepfleet::<issue number>", file=sys.stderr)
+        return 128
+    helper = Helper(int(argv[2]))
+    out = sys.stdout
+    lines = iter(sys.stdin.readline, "")
+    for line in lines:
+        line = line.rstrip("\n")
+        if not line:
+            return 0
+        if line == "capabilities":
+            out.write("push\noption\n\n")
+        elif line.startswith("option "):
+            name, _, value = line[len("option "):].partition(" ")
+            out.write(helper.option(name, value) + "\n")
+        elif line in ("list", "list for-push"):
+            try:
+                helper.remote = helper.list_remote()
+            except (HelperError, pepfleet.FleetError) as error:
+                print(f"pep-fleet: cannot list the remote's branches: {error}", file=sys.stderr)
+                return 128
+            for ref, sha in sorted(helper.remote.items()):
+                out.write(f"{sha} {ref}\n")
+            out.write("\n")
+        elif line.startswith("push "):
+            batch = [line[len("push "):]]
+            for more in lines:
+                more = more.rstrip("\n")
+                if not more:
+                    break
+                if more.startswith("push "):
+                    batch.append(more[len("push "):])
+            for spec in batch:
+                out.write(helper.push(spec) + "\n")
+            out.write("\n")
+        else:
+            print(f"pep-fleet: unknown remote-helper command: {line}", file=sys.stderr)
+            return 128
+        out.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

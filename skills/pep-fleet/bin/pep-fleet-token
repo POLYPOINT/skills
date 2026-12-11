@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Print a token the broker minted, from the pep-fleet MCP server.
+
+    pep-fleet-token github                read-only GitHub token
+    pep-fleet-token github --issue <n>    the token of your claim on #<n>, for the PR and the issue (GH_TOKEN)
+    pep-fleet-token ado                   read-only Azure DevOps token of your claim (PDX_FEED_TOKEN)
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+
+import pepfleet  # noqa: E402
+
+
+def issue_number(text: str) -> int:
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"not an issue number: {text}")
+    return int(text)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="pep-fleet-token", description="Print a token the pep-fleet broker "
+                                     "minted. It lasts an hour at most; ask again for a fresh one.")
+    parser.add_argument("kind", choices=("github", "ado"))
+    parser.add_argument("--issue", type=issue_number, help="the claimed issue, for a token with its write scopes")
+    args = parser.parse_args(argv)
+    try:
+        answer = pepfleet.ask_token(args.kind, args.issue)
+    except pepfleet.FleetError as error:
+        print(f"pep-fleet-token: {error}", file=sys.stderr)
+        return 1
+    print(answer["token"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

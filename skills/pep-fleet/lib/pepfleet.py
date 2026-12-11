@@ -1,0 +1,455 @@
+"""What the pep-fleet plugin's MCP server, hook and git helpers share.
+
+The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
+
+    broker                  the broker's base URL, as found last
+    config.json             the checkout fleet_setup cloned or found
+    claims/<n>.json         a claim this machine holds: issue, branch, worktree, key, checkout, taken_at
+    claims/<n>.renew        its mtime is when the hook renews the claim next
+    keys/<n>, keys/<n>.pub  the claim's SSH key pair
+    run/<pid>.sock          the token socket of a running MCP server
+
+Tokens are never written down: each MCP server holds its own in memory and answers them over its socket.
+
+Runs on the macOS system Python 3.9.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+BIN = PLUGIN_ROOT / "bin"
+
+# The broker's port on its host. The tailnet policy drops a donor's packets to every other port of a fleet host.
+BROKER_PORT = 8431
+PROBE_SECONDS = 3
+REQUEST_SECONDS = 60
+TOKEN_SECONDS = 90
+# The CLI inside the macOS app, for a machine whose PATH has no tailscale.
+TAILSCALE_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+# The lease of a claim lasts four hours; the hook renews it once two of them are left, as the fleet's hook does.
+RENEW_EVERY = 2 * 3600
+NO_SERVER = ("no pep-fleet MCP server runs on this machine: start a Claude Code session with the pep-fleet plugin, "
+             "which starts one")
+
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_broker = None  # this process's broker URL, once found
+
+
+class FleetError(Exception):
+    """A failure, in one line for the developer."""
+
+
+class BrokerError(FleetError):
+    """An answer of the broker outside 2xx, with its status and its error text."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(f"{message} (HTTP {status})")
+        self.status = status
+        self.message = message
+
+
+# --- state ---------------------------------------------------------------------------------------------------
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or ""
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".local", "state")
+    path = Path(base) / "pep-fleet"
+    for sub in ("claims", "keys", "run"):
+        (path / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def write_json(path: Path, value) -> None:
+    """Write a JSON file readable by its owner only, whole or not at all."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    os.replace(temp, path)
+
+
+def read_json(path: Path):
+    try:
+        with open(path) as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
+
+
+def config() -> dict:
+    value = read_json(state_dir() / "config.json")
+    return value if isinstance(value, dict) else {}
+
+
+def save_config(**values) -> None:
+    write_json(state_dir() / "config.json", {**config(), **values})
+
+
+def checkout_path(given: str | None = None) -> Path:
+    """The vinculum checkout: the argument, else PEP_FLEET_CHECKOUT, else the one setup recorded, else ~/repos/vinculum."""
+    path = given or os.environ.get("PEP_FLEET_CHECKOUT") or config().get("checkout") or "~/repos/vinculum"
+    return Path(os.path.expanduser(path)).absolute()
+
+
+def claim_file(n: int) -> Path:
+    return state_dir() / "claims" / f"{n}.json"
+
+
+def renew_file(n: int) -> Path:
+    return state_dir() / "claims" / f"{n}.renew"
+
+
+def key_file(n: int) -> Path:
+    return state_dir() / "keys" / str(n)
+
+
+def read_claim(n: int) -> dict | None:
+    value = read_json(claim_file(n))
+    return value if isinstance(value, dict) else None
+
+
+def write_claim(record: dict) -> None:
+    write_json(claim_file(record["issue"]), record)
+
+
+def claims() -> list:
+    records = []
+    for path in sorted((state_dir() / "claims").glob("*.json")):
+        record = read_json(path)
+        if isinstance(record, dict) and isinstance(record.get("issue"), int):
+            records.append(record)
+    return sorted(records, key=lambda record: record["issue"])
+
+
+def renew_due(n: int, at: float) -> None:
+    """Set when the hook renews claim n next."""
+    path = renew_file(n)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.close(fd)
+    os.utime(path, (at, at))
+
+
+def forget_claim(n: int) -> list:
+    """Delete the claim's record, its renew time and its key pair; the paths deleted."""
+    key = key_file(n)
+    gone = []
+    for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
+        try:
+            path.unlink()
+            gone.append(path)
+        except FileNotFoundError:
+            pass
+    return gone
+
+
+def claim_for(directory: str) -> dict | None:
+    """The claim whose worktree holds the directory."""
+    here = os.path.realpath(directory)
+    for record in claims():
+        worktree = record.get("worktree")
+        if isinstance(worktree, str):
+            root = os.path.realpath(worktree)
+            if here == root or here.startswith(root + os.sep):
+                return record
+    return None
+
+
+# --- processes -------------------------------------------------------------------------------------------------
+
+def tool_env(extra_path=(), extra_env=None) -> dict:
+    """The environment of the plugin's subprocesses: bin/ first on PATH, so git finds the credential and remote
+    helpers, and no prompt, so a missing credential fails instead of waiting."""
+    env = dict(os.environ)
+    parts = [str(BIN), *[part for part in env.get("PATH", "").split(os.pathsep) if part], *extra_path]
+    env["PATH"] = os.pathsep.join(parts)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(extra_env or {})
+    return env
+
+
+def which(command: str, extra_path=()) -> str | None:
+    return shutil.which(command, path=tool_env(extra_path)["PATH"])
+
+
+def run(argv, cwd=None, timeout=None, extra_path=(), extra_env=None, stdin=None) -> subprocess.CompletedProcess:
+    """Run a command and capture its output. A missing command exits 127, a timeout 124. The command runs in a
+    session of its own, so an installer that wants a password fails instead of prompting on the terminal of the
+    Claude Code session."""
+    env = tool_env(extra_path, extra_env)
+    executable = argv[0] if os.sep in argv[0] else shutil.which(argv[0], path=env["PATH"])
+    if executable is None:
+        return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]} is not installed")
+    try:
+        return subprocess.run([executable, *argv[1:]], cwd=cwd, env=env, timeout=timeout, capture_output=True,
+                              text=True, errors="replace", start_new_session=True,
+                              input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", f"{argv[0]} ran past {timeout} s")
+    except OSError as error:
+        return subprocess.CompletedProcess(argv, 126, "", f"{argv[0]} did not start: {error.strerror or error}")
+
+
+def last_line(*texts: str) -> str:
+    for text in texts:
+        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        if lines:
+            return lines[-1]
+    return ""
+
+
+def failure(result: subprocess.CompletedProcess) -> str:
+    """Why a command failed, in one line."""
+    command = " ".join(str(part) for part in result.args[:3])
+    why = last_line(result.stderr, result.stdout)
+    return f"{command} exited {result.returncode}" + (f": {why}" if why else "")
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# --- time ------------------------------------------------------------------------------------------------------
+
+_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)")
+
+
+def parse_time(text) -> float:
+    """Seconds since the epoch of an RFC 3339 time, as Go and GitHub write it: Python 3.9's fromisoformat takes
+    neither a Z nor nine digits of a second."""
+    match = _TIME.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        raise ValueError(f"not an RFC 3339 time: {text!r}")
+    fraction = (match[2] or "").ljust(6, "0")[:6]
+    zone = "+00:00" if match[3] == "Z" else match[3]
+    return datetime.fromisoformat(f"{match[1]}.{fraction}{zone}").timestamp()
+
+
+# --- tailscale and the broker ----------------------------------------------------------------------------------
+
+def tailscale_cli(extra_path=()) -> str | None:
+    found = which("tailscale", extra_path)
+    if found:
+        return found
+    return TAILSCALE_APP_CLI if os.access(TAILSCALE_APP_CLI, os.X_OK) else None
+
+
+def tailscale_status(extra_path=()) -> dict:
+    cli = tailscale_cli(extra_path)
+    if cli is None:
+        raise FleetError("Tailscale is not installed: run fleet_setup")
+    result = run([cli, "status", "--json"], timeout=20, extra_path=extra_path)
+    try:
+        status = json.loads(result.stdout)
+    except ValueError:
+        raise FleetError(f"tailscale status --json printed no status: {failure(result)}") from None
+    if not isinstance(status, dict):
+        raise FleetError("tailscale status --json printed no status")
+    return status
+
+
+def tailnet_login(status: dict) -> str | None:
+    """The login this machine joined the tailnet with."""
+    user = (status.get("Self") or {}).get("UserID")
+    entry = (status.get("User") or {}).get(str(user)) or {}
+    login = entry.get("LoginName")
+    return login if isinstance(login, str) and login else None
+
+
+def http(method: str, url: str, body: bytes | None = None, headers=None, timeout: float = REQUEST_SECONDS,
+         proxies: bool = False):
+    """(status, body) of an HTTP request. The broker is on the tailnet, so its requests bypass any proxy."""
+    request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+    opener = urllib.request.build_opener() if proxies else _NO_PROXY
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.read()
+
+
+def _json(raw: bytes):
+    try:
+        return json.loads(raw.decode("utf-8") or "null")
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def whoami_at(base: str):
+    """The whoami answer of the broker at base, or an error dict when something answered but not as the broker."""
+    try:
+        status, raw = http("GET", base + "/v1/donor/whoami", timeout=PROBE_SECONDS)
+    except (OSError, ValueError):
+        return None
+    answer = _json(raw)
+    if status == 200 and isinstance(answer, dict) and isinstance(answer.get("login"), str):
+        return answer
+    if isinstance(answer, dict) and isinstance(answer.get("error"), str):
+        return {"error": answer["error"], "status": status}
+    return None
+
+
+def discover(extra_path=()) -> str:
+    """The broker's base URL: the tagged peer online whose broker port answers whoami first."""
+    status = tailscale_status(extra_path)
+    bases = []
+    for peer in (status.get("Peer") or {}).values():
+        if not (isinstance(peer, dict) and peer.get("Online") and peer.get("Tags")):
+            continue
+        ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
+        if ipv4:
+            bases.append(f"http://{ipv4}:{BROKER_PORT}")
+    if not bases:
+        raise FleetError("no tagged peer is online on the tailnet, so no broker can answer: is Tailscale "
+                         "logged in with your company login?")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(bases)))
+    refusals = []
+    try:
+        futures = {pool.submit(whoami_at, base): base for base in bases}
+        for future in concurrent.futures.as_completed(futures):
+            answer = future.result()
+            if answer and "login" in answer:
+                return futures[future]
+            if answer:
+                refusals.append(f"{futures[future]} answers HTTP {answer['status']}: {answer['error']}")
+    finally:
+        pool.shutdown(wait=False)
+    if refusals:
+        raise FleetError("the broker refuses this machine: " + "; ".join(refusals))
+    raise FleetError(f"none of the {len(bases)} tagged peers online answers whoami on port {BROKER_PORT}: "
+                     "the broker is down, or the tailnet does not admit this machine to it")
+
+
+def broker_url(refresh: bool = False) -> str:
+    """PEP_FLEET_BROKER, else the URL found last while it answers, else a new search of the tailnet."""
+    global _broker
+    override = os.environ.get("PEP_FLEET_BROKER")
+    if override:
+        return override.rstrip("/")
+    cache = state_dir() / "broker"
+    if not refresh:
+        if _broker:
+            return _broker
+        try:
+            cached = cache.read_text().strip()
+        except OSError:
+            cached = ""
+        if cached:
+            _broker = cached
+            return cached
+    found = discover()
+    temp = cache.with_name(f".broker.{os.getpid()}")
+    temp.write_text(found + "\n")
+    os.replace(temp, cache)
+    _broker = found
+    return found
+
+
+def request(method: str, path: str, query=None, body: bytes | None = None, content_type: str | None = None,
+            timeout: float = REQUEST_SECONDS) -> dict:
+    """The broker's JSON answer to a donor route. BrokerError for an answer outside 2xx, FleetError when no broker
+    answers. A URL from an earlier search that no longer connects is searched for once more."""
+    query = {key: value for key, value in (query or {}).items() if value is not None}
+    headers = {"Accept": "application/json"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    for attempt in (0, 1):
+        base = broker_url(refresh=attempt == 1)
+        url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        try:
+            status, raw = http(method, url, body, headers, timeout)
+            break
+        except urllib.error.URLError as error:  # no connection; a read that timed out is no URLError
+            if attempt == 0 and not os.environ.get("PEP_FLEET_BROKER"):
+                continue
+            raise FleetError(f"the broker at {base} does not answer: {error.reason}") from None
+        except OSError as error:
+            raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
+    answer = _json(raw)
+    if not 200 <= status < 300:
+        if isinstance(answer, dict) and isinstance(answer.get("error"), str):
+            raise BrokerError(status, answer["error"])
+        raise BrokerError(status, raw[:200].decode("utf-8", "replace").strip() or "no error text")
+    return answer if isinstance(answer, dict) else {}
+
+
+def git_base() -> str:
+    """Where the repository the token answer names is cloned from; PEP_FLEET_GIT_BASE is for tests."""
+    return (os.environ.get("PEP_FLEET_GIT_BASE") or "https://github.com").rstrip("/")
+
+
+def github_api() -> str:
+    return (os.environ.get("PEP_FLEET_GITHUB_API") or "https://api.github.com").rstrip("/")
+
+
+def repository_url(repository: str) -> str:
+    return f"{git_base()}/{repository}.git"
+
+
+# --- the token socket's client ---------------------------------------------------------------------------------
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def ask_token(kind: str, issue: int | None = None) -> dict:
+    """A token from a running MCP server, {"token", "expires_at", "repository"}, the newest server first."""
+    message = {"kind": kind}
+    if issue is not None:
+        message["issue"] = issue
+    line = (json.dumps(message) + "\n").encode()
+    sockets = sorted((state_dir() / "run").glob("*.sock"), key=_mtime, reverse=True)
+    for path in sockets:
+        if not path.stem.isdigit() or not alive(int(path.stem)):
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(TOKEN_SECONDS)
+                connection.connect(str(path))
+                connection.sendall(line)
+                answer = _json(_read_line(connection))
+        except OSError:
+            continue
+        if not isinstance(answer, dict):
+            continue
+        if isinstance(answer.get("error"), str):
+            raise FleetError(answer["error"])
+        if isinstance(answer.get("token"), str):
+            return answer
+    raise FleetError(NO_SERVER)
+
+
+def _read_line(connection: socket.socket) -> bytes:
+    data = b""
+    while not data.endswith(b"\n") and len(data) < 1 << 16:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
