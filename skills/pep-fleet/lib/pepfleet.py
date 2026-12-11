@@ -420,6 +420,21 @@ def repository_url(repository: str) -> str:
     return f"{git_base()}/{repository}.git"
 
 
+GITHUB_SSH = re.compile(r"(?:ssh://)?git@github\.com[:/](.+)")
+
+
+def is_clone_of(origin: str, repository: str) -> bool:
+    """Whether an origin URL names the repository: its HTTPS URL, or GitHub's SSH URL, with or without .git."""
+    def bare(url: str) -> str:
+        url = url.rstrip("/")
+        return url[:-len(".git")] if url.endswith(".git") else url
+
+    ssh = GITHUB_SSH.fullmatch(origin.strip())
+    if ssh:
+        return bare(ssh.group(1)).lower() == repository.lower()
+    return bare(origin.strip()) == bare(repository_url(repository))
+
+
 # --- the token socket's client ---------------------------------------------------------------------------------
 
 def _mtime(path: Path) -> float:
