@@ -110,6 +110,11 @@ def plan_worktree(checkout: Path, issue: int, title: str) -> tuple:
     return branch, start, checkout.parent / f"work-{issue}-{directory}"
 
 
+def a(noun) -> str:
+    """The noun with its indefinite article: a lender, an operator."""
+    return f"{'an' if str(noun)[:1].lower() in 'aeiou' else 'a'} {noun}"
+
+
 def brew_bins() -> tuple:
     """Homebrew's bin directories on this machine, for a server whose PATH lacks them."""
     return tuple(os.path.dirname(path) for path in BREW_PATHS if os.path.isdir(os.path.dirname(path)))
@@ -278,12 +283,15 @@ class Fleet:
                 say("vinculum", f"failed: {target} exists and is no git checkout; name another with checkout", True)
                 return False
             origin = git(target, "config", "--get", "remote.origin.url", check=False).stdout.strip()
-            if origin.rstrip("/") not in (url, url[:-len(".git")]):
+            if not pepfleet.is_clone_of(origin, repository):
                 say("vinculum", f"failed: {target} is a clone of {origin or 'nothing'}, not {url}; set its origin "
                     "to that URL or name another checkout", True)
                 return False
+            # A clone over SSH is the developer's own, with their own GitHub credentials for git and LFS. The read
+            # token would replace them, and LFS pushes from that checkout would fail.
+            own = pepfleet.GITHUB_SSH.fullmatch(origin) is not None
             changed = False
-            for key, values in settings:
+            for key, values in ([] if own else settings):
                 have = git(target, "config", "--get-all", key, check=False).stdout.splitlines()
                 if have != list(values):
                     git(target, "config", "--unset-all", key, check=False)
@@ -329,7 +337,7 @@ class Fleet:
         whoami, why = None, None
         try:
             whoami = pepfleet.request("GET", "/v1/donor/whoami")
-            broker = (True, f"{pepfleet.broker_url()} knows you as {whoami.get('login')}, a {whoami.get('kind')}")
+            broker = (True, f"{pepfleet.broker_url()} knows you as {whoami.get('login')}, {a(whoami.get('kind'))}")
         except FleetError as error:
             why = str(error)
             broker = (False, why)
@@ -601,8 +609,8 @@ class Fleet:
         lines = []
         try:
             who = pepfleet.request("GET", "/v1/donor/whoami")
-            lines.append(f"you: {who.get('login')} as {who.get('host')}, a {who.get('kind')}; naming an issue or "
-                         f"a feature, a {who.get('named_kind')}")
+            lines.append(f"you: {who.get('login')} as {who.get('host')}, {a(who.get('kind'))}; naming an issue or "
+                         f"a feature, {a(who.get('named_kind'))}")
             lines.append(f"broker: {pepfleet.broker_url()}")
         except FleetError as error:
             lines.append(f"broker: not reached: {error}")

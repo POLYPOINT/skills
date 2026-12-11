@@ -35,6 +35,11 @@ class HealthTest(FleetCase):
         lines = self.lines(text)
         return {line.split(":", 1)[0]: line for line in lines}, lines, failed
 
+    def test_an_operator_is_an_operator(self):
+        self.broker.whoami.update(kind="operator")
+        checks, lines, _ = self.health()
+        self.assertIn(f"knows you as {LOGIN}, an operator", checks["PASS broker"], lines)
+
     def test_a_ready_machine_passes_every_line_in_order(self):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
@@ -321,6 +326,10 @@ class StatusReleaseTest(FleetCase):
         lines = self.lines(text)
         self.assertEqual(lines[0], f"you: {LOGIN} as donor-dev, a lender; naming an issue or a feature, a team "
                                    "developer")
+        self.broker.whoami.update(kind="operator", named_kind="operator")
+        text, _ = self.fleet.call("fleet_status", {})
+        self.assertEqual(self.lines(text)[0], f"you: {LOGIN} as donor-dev, an operator; naming an issue or a "
+                                              "feature, an operator")
         self.assertEqual(lines[1], f"broker: {self.broker.url}")
         self.assertEqual(lines[2], f"checkout: {self.box.checkout}")
         self.assertTrue(lines[3].startswith(f"#7 {self.record['branch']}: worktree {self.record['worktree']}, key "

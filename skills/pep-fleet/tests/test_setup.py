@@ -1,6 +1,7 @@
 """fleet_setup with fake brew, tailscale, docker, colima, gh, git-lfs and mise on a PATH of temporary directories."""
 
 import os
+import subprocess
 import unittest
 
 from tests.support import LOGIN, PINS, FleetCase, pepfleet, tools
@@ -140,6 +141,31 @@ class SetupTest(FleetCase):
         self.assertTrue(failed)
         self.assertIn("is a clone of https://example.com/other.git", "\n".join(lines))
         self.assertIn("mise install: skipped: no checkout", lines)
+
+    def test_a_checkout_cloned_over_ssh_is_taken(self):
+        self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
+        self.box.docker_up()
+        self.box.clone()
+        for origin in ("git@github.com:acme/vinculum.git", "ssh://git@github.com/Acme/Vinculum",
+                       "git@github.com:acme/vinculum/"):
+            self.box.git("remote", "set-url", "origin", origin, cwd=self.box.checkout)
+            lines, failed = self.setup_lines()
+            self.assertFalse(failed, lines)
+            self.assertTrue(any(line.startswith(f"vinculum: present at {self.box.checkout}") for line in lines), lines)
+            self.assertEqual(self.box.git("remote", "get-url", "origin", cwd=self.box.checkout), origin)
+            # The developer's own GitHub credentials stay: no read token for HTTPS, no LFS settings.
+            local = subprocess.run(["git", "config", "--local", "--get-regexp", r"^credential\.|^lfs\."],
+                                   cwd=self.box.checkout, env=os.environ, capture_output=True, text=True)
+            self.assertEqual(local.stdout, "")
+
+    def test_a_checkout_of_another_repository_over_ssh_is_refused(self):
+        self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
+        self.box.docker_up()
+        self.box.clone()
+        self.box.git("remote", "set-url", "origin", "git@github.com:acme/other.git", cwd=self.box.checkout)
+        lines, failed = self.setup_lines()
+        self.assertTrue(failed)
+        self.assertIn("is a clone of git@github.com:acme/other.git", "\n".join(lines))
 
     def test_the_checkout_argument_wins(self):
         self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
