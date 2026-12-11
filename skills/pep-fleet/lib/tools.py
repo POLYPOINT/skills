@@ -25,6 +25,9 @@ TAILSCALE_CASK = "tailscale-app"
 INSTALL_SECONDS = 1800
 CLONE_SECONDS = 3600
 GIT_SECONDS = 900
+# Above the broker's own bound on a claim, its reads of GitHub and then five minutes of claim.py, which it finishes
+# even when the donor hangs up.
+CLAIM_SECONDS = 360
 # Below this much free disk on the home volume, in GB of 10**9 bytes, the disk line fails, as on a fleet host.
 DISK_FLOOR_GB = 50
 GB = 10 ** 9
@@ -293,7 +296,16 @@ class Fleet:
                     say("vinculum", f"failed: {failure(result)}", True)
                     return False
                 changed = True
-            say("vinculum", f"present at {target}" + (", credential helper and LFS set" if changed else ""))
+            # A file git-lfs lists with "-" is still its pointer, as after a pull that failed.
+            listed = git(target, "lfs", "ls-files", check=False).stdout.splitlines()
+            pulled = any(line.split()[1:2] == ["-"] for line in listed)
+            if pulled:
+                result = git(target, "lfs", "pull", timeout=CLONE_SECONDS, check=False)
+                if result.returncode:
+                    say("vinculum", f"present at {target}, but {failure(result)}", True)
+                    return False
+            say("vinculum", f"present at {target}" + (", credential helper and LFS set" if changed else "")
+                + (", LFS objects pulled" if pulled else ""))
             return True
         target.parent.mkdir(parents=True, exist_ok=True)
         options = [part for key, values in settings for value in values for part in ("-c", f"{key}={value}")]
@@ -426,12 +438,25 @@ class Fleet:
             issue, title, url = task.get("issue"), task.get("title"), task.get("url")
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
-        claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None})
+        held = pepfleet.read_claim(issue) is not None  # taken on this machine before, maybe in a session at work
+        try:
+            claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None},
+                                       timeout=CLAIM_SECONDS)
+        except BrokerError:
+            raise
+        except FleetError as error:
+            raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
+                             f"issue {issue}, or run fleet_release with issue {issue}") from None
         made = {}
         try:
             return self._prepare(checkout, issue, title, url, claimed, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
+            left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
+            if held:
+                raise FleetError(f"claimed #{issue} again, then failed: {why}. The claim, its record and its key "
+                                 "stay, as this machine held them before; take it again, or run fleet_release with "
+                                 f"issue {issue}.{left}") from None
             try:
                 pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
                 released = "released the claim again"
@@ -439,7 +464,6 @@ class Fleet:
                 released = f"could not release the claim: {release_error}; run fleet_release with issue {issue}"
             pepfleet.forget_claim(issue)
             self.store.forget(issue)
-            left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
     def _prepare(self, checkout: Path, issue: int, title, url, claimed: dict, made: dict) -> str:
@@ -461,6 +485,13 @@ class Fleet:
         made["worktree"] = worktree
         git(checkout, "config", "extensions.worktreeConfig", "true")
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
+        # git pushes to every push URL, and the checkout's or the global config's add to the worktree's.
+        others = [value for value in git(worktree, "config", "--get-all", "remote.origin.pushurl").stdout.split()
+                  if value != f"pepfleet::{issue}"]
+        if others:
+            raise FleetError(f"origin has the push URL {', '.join(others)} besides the broker's, and git would push "
+                             "there too: remove it with `git config --unset-all remote.origin.pushurl` in the "
+                             "checkout, or with --global, then take the task again")
         key = pepfleet.key_file(issue)
         if not key.exists():
             result = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pep-fleet #{issue}", "-f",

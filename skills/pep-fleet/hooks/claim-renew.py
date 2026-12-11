@@ -45,7 +45,9 @@ def renew(record: dict, now: float):
         except pepfleet.BrokerError as error:
             if error.status not in (403, 409):
                 return None
-            pepfleet.write_claim({**record, "stopped": error.message})
+            current = pepfleet.read_claim(issue)
+            if current is not None:  # a release since the record was read deleted it, and it stays deleted
+                pepfleet.write_claim({**current, "stopped": error.message})
             return REFUSED.format(issue=issue, why=error.message.rstrip("."))
         except pepfleet.FleetError:
             return None

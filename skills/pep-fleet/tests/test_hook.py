@@ -1,8 +1,11 @@
 """hooks/claim-renew.py: a tool call in a claim's worktree renews the claim through the broker when it is due."""
 
+import fcntl
+import importlib.util
 import json
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -63,6 +66,27 @@ class HookTest(FleetCase):
         self.due(-1)
         self.assertEqual(self.hook().stdout, "")
         self.assertEqual(len(self.renews()), 1)
+
+    def test_a_release_while_the_renewal_is_in_flight_stays_released(self):
+        spec = importlib.util.spec_from_file_location("claim_renew", HOOK)
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        record = pepfleet.read_claim(7)
+        self.broker.claims.discard(7)
+        pepfleet.forget_claim(7)  # the release, after the hook read the record and before the broker refused
+        self.assertIn("refused to renew the claim on #7", hook.renew(record, time.time() + 1))
+        self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_forgetting_a_claim_waits_for_the_renewal_in_flight(self):
+        with open(pepfleet.renew_file(7), "rb") as renewing:
+            fcntl.flock(renewing, fcntl.LOCK_EX)
+            forget = threading.Thread(target=pepfleet.forget_claim, args=(7,))
+            forget.start()
+            forget.join(0.5)
+            self.assertTrue(forget.is_alive())
+            self.assertIsNotNone(pepfleet.read_claim(7))
+        forget.join(10)
+        self.assertIsNone(pepfleet.read_claim(7))
 
     def test_a_broker_that_fails_is_tried_again_ten_minutes_later(self):
         self.broker.refuse[("PUT", "/v1/donor/claims/7")] = (502, "claim.py failed")

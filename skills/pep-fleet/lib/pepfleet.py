@@ -17,6 +17,7 @@ Runs on the macOS system Python 3.9.
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import json
 import os
 import re
@@ -34,6 +35,9 @@ BIN = PLUGIN_ROOT / "bin"
 
 # The broker's port on its host. The tailnet policy drops a donor's packets to every other port of a fleet host.
 BROKER_PORT = 8431
+# The tag of the fleet's own hosts, the broker's among them. Other tagged devices, such as the DeployMate envs whose
+# shell a donor gets, are no broker and are never asked.
+FLEET_TAG = "tag:fleet"
 PROBE_SECONDS = 3
 REQUEST_SECONDS = 60
 TOKEN_SECONDS = 90
@@ -146,16 +150,27 @@ def renew_due(n: int, at: float) -> None:
 
 
 def forget_claim(n: int) -> list:
-    """Delete the claim's record, its renew time and its key pair; the paths deleted."""
-    key = key_file(n)
-    gone = []
-    for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
-        try:
-            path.unlink()
-            gone.append(path)
-        except FileNotFoundError:
-            pass
-    return gone
+    """Delete the claim's record, its renew time and its key pair; the paths deleted. It waits for the lock the hook
+    holds on the renew time while it renews, so a renewal in flight writes no record back after the deletion."""
+    try:
+        lock = os.open(renew_file(n), os.O_RDONLY)
+    except FileNotFoundError:
+        lock = None
+    try:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        key = key_file(n)
+        gone = []
+        for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
+            try:
+                path.unlink()
+                gone.append(path)
+            except FileNotFoundError:
+                pass
+        return gone
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 def claim_for(directory: str) -> dict | None:
@@ -258,7 +273,8 @@ def tailscale_status(extra_path=()) -> dict:
     cli = tailscale_cli(extra_path)
     if cli is None:
         raise FleetError("Tailscale is not installed: run fleet_setup")
-    result = run([cli, "status", "--json"], timeout=20, extra_path=extra_path)
+    # The app's binary opens the app instead unless it sees a terminal's variables or this one.
+    result = run([cli, "status", "--json"], timeout=20, extra_path=extra_path, extra_env={"TAILSCALE_BE_CLI": "1"})
     try:
         status = json.loads(result.stdout)
     except ValueError:
@@ -311,18 +327,18 @@ def whoami_at(base: str):
 
 
 def discover(extra_path=()) -> str:
-    """The broker's base URL: the tagged peer online whose broker port answers whoami first."""
+    """The broker's base URL: the peer online, tagged FLEET_TAG, whose broker port answers whoami first."""
     status = tailscale_status(extra_path)
     bases = []
     for peer in (status.get("Peer") or {}).values():
-        if not (isinstance(peer, dict) and peer.get("Online") and peer.get("Tags")):
+        if not (isinstance(peer, dict) and peer.get("Online") and FLEET_TAG in (peer.get("Tags") or [])):
             continue
         ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
         if ipv4:
             bases.append(f"http://{ipv4}:{BROKER_PORT}")
     if not bases:
-        raise FleetError("no tagged peer is online on the tailnet, so no broker can answer: is Tailscale "
-                         "logged in with your company login?")
+        raise FleetError(f"no peer tagged {FLEET_TAG} is online on the tailnet, so no broker can answer: is "
+                         "Tailscale logged in with your company login?")
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(bases)))
     refusals = []
     try:
@@ -337,7 +353,7 @@ def discover(extra_path=()) -> str:
         pool.shutdown(wait=False)
     if refusals:
         raise FleetError("the broker refuses this machine: " + "; ".join(refusals))
-    raise FleetError(f"none of the {len(bases)} tagged peers online answers whoami on port {BROKER_PORT}: "
+    raise FleetError(f"none of the {len(bases)} {FLEET_TAG} peers online answers whoami on port {BROKER_PORT}: "
                      "the broker is down, or the tailnet does not admit this machine to it")
 
 

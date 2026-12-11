@@ -71,6 +71,10 @@ elif name == "docker":
     if not os.path.exists(os.path.join(ROOT, "docker-up")):
         sys.exit("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
     print("Server Version: 27.0")
+elif name == "git-lfs" and args == ["ls-files"]:
+    if os.path.exists(os.path.join(ROOT, "lfs-files")):
+        with open(os.path.join(ROOT, "lfs-files")) as listed:
+            sys.stdout.write(listed.read())
 elif name == "git-lfs" and args == ["install", "--local"]:
     import subprocess
     subprocess.run(["git", "config", "filter.lfs.process", "git-lfs filter-process"], check=True)

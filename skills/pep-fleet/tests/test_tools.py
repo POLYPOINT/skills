@@ -2,13 +2,14 @@
 
 import collections
 import os
+import socket
 import stat
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, FleetCase, pepfleet, tools
+from tests.support import LOGIN, FleetCase, pepfleet, server, tools
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -195,6 +196,28 @@ class TakeTaskTest(FleetCase):
         self.assertIsNone(pepfleet.read_claim(7))
         self.assertFalse(pepfleet.key_file(7).exists())
 
+    def test_a_push_url_of_the_checkout_beside_the_brokers_fails_the_take(self):
+        self.box.git("config", "remote.origin.pushurl", "git@example.com:acme/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("origin has the push URL git@example.com:acme/vinculum.git besides the broker's", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+
+    def test_a_claim_without_an_answer_says_it_may_have_landed(self):
+        real, timeouts = pepfleet.http, []
+
+        def http(method, url, *args, **kwargs):
+            if method == "POST" and "/v1/donor/claims/" in url:
+                timeouts.append(args[2])
+                raise socket.timeout("timed out")
+            return real(method, url, *args, **kwargs)
+
+        with mock.patch.object(pepfleet, "http", http):
+            text, failed = self.take()
+        self.assertTrue(failed)
+        self.assertIn("The claim of #42 may have landed all the same: take it again with issue 42", text)
+        self.assertGreater(timeouts[0], 300)
+
     def test_an_issue_and_a_feature_together_are_refused(self):
         text, failed = self.take(issue=7, feature=900)
         self.assertEqual((text, failed), ("name an issue or a feature, not both", True))
@@ -239,6 +262,23 @@ class StatusReleaseTest(FleetCase):
         self.assertFalse(failed)
         self.assertIn("the broker holds no claim of yours on #7", text)
         self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_a_failed_take_of_a_claim_held_before_keeps_it(self):
+        self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertTrue(failed)
+        self.assertIn("claimed #7 again, then failed", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).exists())
+
+    def test_a_release_in_another_session_ends_the_held_claim_token(self):
+        self.assertEqual(self.store.get("github", 7)["token"], "tok-7-1")
+        text, failed = tools.Fleet(server.TokenStore(), platform="darwin").call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        with self.assertRaisesRegex(pepfleet.FleetError, "no live claim of yours on #7"):
+            self.store.get("github", 7)
 
     def test_release_the_broker_fails_keeps_the_record(self):
         self.broker.refuse[("DELETE", "/v1/donor/claims/7")] = (502, "GitHub did not answer")

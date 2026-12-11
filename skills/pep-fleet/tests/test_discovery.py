@@ -1,6 +1,7 @@
 """Finding the broker on the tailnet, and the helpers that read Tailscale's status and the broker's times."""
 
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -38,8 +39,23 @@ class DiscoveryTest(FleetCase):
 
     def test_no_tagged_peer_online_says_so(self):
         self.box.tailscale(peers={"a": peer("127.0.0.1", tags=None)})
-        with self.assertRaisesRegex(pepfleet.FleetError, "no tagged peer is online"):
+        with self.assertRaisesRegex(pepfleet.FleetError, "no peer tagged tag:fleet is online"):
             pepfleet.broker_url()
+
+    def test_a_peer_with_another_tag_is_never_asked(self):
+        self.box.tailscale(peers={"env": peer("127.0.0.1", tags=("tag:deploymate",))})
+        with self.assertRaisesRegex(pepfleet.FleetError, "no peer tagged tag:fleet is online"):
+            pepfleet.broker_url()
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/whoami"), [])
+
+    def test_the_apps_binary_is_told_to_run_as_the_cli(self):
+        status = self.box.root / "tailscale.json"
+        app = self.box.fakes / "tailscale"
+        app.write_text(f"#!{sys.executable}\nimport os, sys\nif os.environ.get('TAILSCALE_BE_CLI') != '1':\n"
+                       f"    sys.exit('opened the app')\nsys.stdout.write(open({str(status)!r}).read())\n")
+        app.chmod(0o755)
+        self.box.tailscale(peers={"d": peer("127.0.0.1")})
+        self.assertEqual(pepfleet.broker_url(), self.broker.url)
 
     def test_a_broker_that_refuses_the_login_is_named(self):
         self.box.tailscale(peers={"d": peer("127.0.0.1")})

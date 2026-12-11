@@ -58,6 +58,9 @@ class TokenStore:
             lock = self._locks.setdefault(key, threading.Lock())
         with lock:
             held = self._held.get(key)
+            # A claim's token is held while its record is: a release in any session deletes the record.
+            if held and issue is not None and not pepfleet.claim_file(issue).exists():
+                held = None
             if held and held[0] > time.time():
                 if "error" in held[1]:
                     raise FleetError(held[1]["error"])

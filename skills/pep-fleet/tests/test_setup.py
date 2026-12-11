@@ -44,6 +44,19 @@ class SetupTest(FleetCase):
         again, _ = self.setup_lines()
         self.assertIn(f"vinculum: present at {self.box.checkout}", again)
 
+    def test_a_checkout_with_lfs_pointers_left_pulls_them(self):
+        self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
+        self.box.docker_up()
+        self.box.clone()
+        self.setup_lines()
+        pulls = lambda: [call for call in self.box.calls() if call[0] == "git-lfs" and call[1] == "pull"]  # noqa: E731
+        self.assertEqual(pulls(), [])
+        (self.box.root / "lfs-files").write_text("0123456789 * a.png\n9876543210 - b.png\n")
+        lines, failed = self.setup_lines()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertIn(f"vinculum: present at {self.box.checkout}, LFS objects pulled", lines)
+        self.assertEqual(len(pulls()), 1)
+
     def test_a_bare_machine_gets_docker_tools_clone_and_mise(self):
         self.box.fake("tailscale", "docker")
         lines, failed = self.setup_lines()
