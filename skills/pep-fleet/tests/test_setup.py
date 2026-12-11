@@ -1,6 +1,7 @@
 """fleet_setup with fake brew, tailscale, docker, colima, gh, git-lfs and mise on a PATH of temporary directories."""
 
 import os
+import subprocess
 import unittest
 
 from tests.support import LOGIN, FleetCase, pepfleet, tools
@@ -138,6 +139,10 @@ class SetupTest(FleetCase):
             self.assertFalse(failed, lines)
             self.assertTrue(any(line.startswith(f"vinculum: present at {self.box.checkout}") for line in lines), lines)
             self.assertEqual(self.box.git("remote", "get-url", "origin", cwd=self.box.checkout), origin)
+            # The developer's own GitHub credentials stay: no read token for HTTPS, no LFS settings.
+            local = subprocess.run(["git", "config", "--local", "--get-regexp", r"^credential\.|^lfs\."],
+                                   cwd=self.box.checkout, env=os.environ, capture_output=True, text=True)
+            self.assertEqual(local.stdout, "")
 
     def test_a_checkout_of_another_repository_over_ssh_is_refused(self):
         self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
