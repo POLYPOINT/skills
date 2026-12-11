@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 
-from tests.support import HOOK, FleetCase, pepfleet
+from tests.support import HOOK, FleetCase, pepfleet, usage
 
 
 class HookTest(FleetCase):
@@ -45,6 +45,16 @@ class HookTest(FleetCase):
         self.hook()
         self.assertEqual(len(self.renews()), 1)
 
+    def test_a_renewal_keeps_the_claims_window_until_the_new_lease(self):
+        self.broker.windows[7] = ["2026-12-11T20:30:00Z"]
+        self.broker.lease = "2026-12-12T03:00:00Z"
+        self.hook()
+        self.assertEqual(pepfleet.read_claim(7)["claimed_at"], "2026-12-11T20:30:00Z")
+        [window] = usage.windows()
+        self.assertEqual({key: window[key] for key in ("issue", "claimed_at", "until", "worktree")},
+                         {"issue": 7, "claimed_at": "2026-12-11T20:30:00Z", "until": "2026-12-12T03:00:00Z",
+                          "worktree": str(self.worktree)})
+
     def test_a_claim_not_yet_due_costs_no_call(self):
         self.due(3600)
         self.hook()
@@ -66,6 +76,7 @@ class HookTest(FleetCase):
         self.due(-1)
         self.assertEqual(self.hook().stdout, "")
         self.assertEqual(len(self.renews()), 1)
+        self.assertEqual(usage.windows(), [])
 
     def test_a_release_while_the_renewal_is_in_flight_stays_released(self):
         spec = importlib.util.spec_from_file_location("claim_renew", HOOK)

@@ -5,6 +5,9 @@ Beside the protocol it listens on run/<pid>.sock in the state directory, mode 06
 git-remote-pepfleet and pep-fleet-token. Each request there is one JSON line, {"kind": "github"|"ado"} with an
 optional "issue"; the answer is one line, {"token", "expires_at", "repository"} or {"error"}. Tokens come from the
 broker on demand and stay in this process's memory only.
+
+At its start it sends the usage reports of the claims that ended without one (lib/usage.py), in a thread of its
+own, so the handshake never waits on the broker.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import pepfleet  # noqa: E402
 import tools  # noqa: E402
+import usage  # noqa: E402
 from pepfleet import BrokerError, FleetError  # noqa: E402
 
 # Newest first: an initialize naming one of these gets it back, any other the newest.
@@ -230,6 +234,14 @@ class Server:
                    "result": {"content": [{"type": "text", "text": text}], "isError": failed}})
 
 
+def report_ended() -> None:
+    try:
+        for line in usage.report_ended():
+            log(f"usage report on {line}")
+    except Exception:  # the server serves its tools whatever the reports do
+        log(f"usage reports failed:\n{traceback.format_exc().rstrip()}")
+
+
 def _stop(signum, frame):
     raise SystemExit(128 + signum)
 
@@ -244,6 +256,7 @@ def main() -> int:
         sock = None
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, _stop)
+    threading.Thread(target=report_ended, name="usage-reports", daemon=True).start()
     try:
         Server(tools.Fleet(store)).serve()
     except KeyboardInterrupt:

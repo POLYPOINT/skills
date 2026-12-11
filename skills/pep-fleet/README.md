@@ -20,10 +20,10 @@ Restart Claude Code, then ask it to run `fleet_setup`.
 | `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing. One line per step: present, installed or failed. |
 | `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers.                       |
 | `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature, and makes its worktree beside the checkout.                                       |
-| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                             |
-| `fleet_release`   | Releases a claim and deletes its SSH key pair. The worktree stays.                                                                                                                                                                    |
+| `fleet_status`    | Who the broker sees you as, where it is, your claims with their worktree and SSH key, and the usage reports still to send.                                                                                                            |
+| `fleet_release`   | Releases a claim, deletes its SSH key pair and sends the broker what the claim's sessions spent ("Usage reports" below). The worktree stays.                                                                                          |
 
-A PostToolUse hook renews the lease of the claim whose worktree the session works in.
+A PostToolUse hook renews the lease of the claim whose worktree the session works in, and notes the lease's new end for the usage report.
 
 ## Tokens and git
 
@@ -35,9 +35,34 @@ The broker mints every token; the MCP server keeps them in memory and hands them
 
 Each of them needs a running Claude Code session with the plugin, which runs the MCP server.
 
+## Usage reports
+
+A task on your Mac runs on your own Claude account, so the fleet learns what it cost only from this plugin. `fleet_release` sums what the claim's sessions spent and sends it to the broker. A claim that ended without a release, because its lease ran out or the Mac was off, gets its report at the next start of the MCP server, in the background, as long as Claude Code still keeps the transcripts (30 days by default).
+
+The report is `POST /v1/donor/claims/<issue>/usage` with this JSON and nothing else:
+
+| Field                                 | What it holds                                                                                         |
+| :------------------------------------ | :---------------------------------------------------------------------------------------------------- |
+| `claimed_at`                          | the start of the claim's window, as the broker's claim answer named it                                |
+| `sessions`                            | the number of sessions with a counted message                                                         |
+| `first_message_at`, `last_message_at` | the times of the first and the last counted message, in whole seconds; null when none counts          |
+| `models`                              | per Claude model id the `input`, `output`, `cache_read`, `cache_write_5m` and `cache_write_1h` tokens |
+
+Only counts, times and model ids leave the Mac: no prompt, text, path, file name or session id.
+
+What counts is each assistant message, from the claim's start to its release, or for a lapsed claim to the end of its lease, of every session that began in the claim's worktree or a directory below it. Such a session counts with its subagents, wherever they and it work later. Claude Code writes a message once per content block, and each message counts once. A message without usage, or of a model that is no Claude model id, such as Claude Code's `<synthetic>`, does not count. A transcript older than the 1-hour cache splits no cache writes, and they count as 5-minute.
+
+What the sum misses:
+
+- a session that began outside the worktree and then worked in it, such as one started in the checkout;
+- a session of a Claude Code with another `CLAUDE_CONFIG_DIR` than the MCP server's;
+- transcripts Claude Code deleted before the report.
+
+A report the broker does not take, for want of a broker, a timeout or an error, is sent again on the same span at the next start of a server, and `fleet_status` lists it until then. One the broker refuses (HTTP 400 or 403) is not sent again. A claim taken before the broker kept claim windows has none, and gets no report.
+
 ## State
 
-`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys and the server sockets. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
+`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys, the server sockets, and each claim's window with the state of its usage report (`usage.json`), which outlives the claim's release. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
 
 ## Tests
 

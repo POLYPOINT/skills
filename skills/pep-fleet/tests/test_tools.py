@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, FleetCase, pepfleet, server, tools
+from tests.support import LOGIN, FleetCase, pepfleet, server, tools, usage
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -195,6 +195,8 @@ class TakeTaskTest(FleetCase):
         self.assertNotIn(7, self.broker.claims)
         self.assertIsNone(pepfleet.read_claim(7))
         self.assertFalse(pepfleet.key_file(7).exists())
+        [window] = usage.pending()
+        self.assertEqual(window["claimed_at"], self.broker.windows[7][-1])
 
     def test_a_push_url_of_the_checkout_beside_the_brokers_fails_the_take(self):
         self.box.git("config", "remote.origin.pushurl", "git@example.com:acme/vinculum.git", cwd=self.box.checkout)
@@ -255,6 +257,18 @@ class StatusReleaseTest(FleetCase):
         self.assertTrue(Path(self.record["worktree"]).is_dir())
         self.assertIn(f"the worktree {self.record['worktree']} stays", text)
         self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
+
+    def test_take_keeps_the_claims_window_and_release_reports_on_it(self):
+        claimed_at = self.broker.windows[7][-1]
+        self.assertEqual(self.record["claimed_at"], claimed_at)
+        [window] = usage.windows()
+        self.assertEqual((window["claimed_at"], window["worktree"]), (claimed_at, self.record["worktree"]))
+        self.assertAlmostEqual(pepfleet.parse_time(window["until"]), time.time() + 4 * 3600, delta=60)
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.reports, [(7, {"claimed_at": claimed_at, "sessions": 0, "first_message_at": None,
+                                                    "last_message_at": None, "models": {}})])
+        self.assertIn("usage: reported no session", text)
 
     def test_release_of_a_claim_the_broker_no_longer_has_cleans_up(self):
         self.broker.claims.discard(7)

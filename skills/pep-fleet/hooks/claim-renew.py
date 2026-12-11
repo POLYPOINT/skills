@@ -7,6 +7,9 @@ claims/<n>.renew in the state directory is when the next renewal is due. Before 
 minutes ahead under a lock, so tool calls that end together renew once and a failed renewal is tried again ten
 minutes later, not at every call.
 
+A renewal also moves the end of the claim's window in the usage state to the lease's new end (lib/usage.py), so a
+claim that lapses later is reported up to there.
+
 A refusal (the claim is no longer this person's, or its issue stopped the work) ends the renewals and tells the
 session once. The hook never blocks a tool call: it exits 0 whatever happens.
 """
@@ -20,6 +23,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
 import pepfleet  # noqa: E402
+import usage  # noqa: E402
 
 RETRY = 10 * 60
 TIMEOUT = 20
@@ -41,7 +45,7 @@ def renew(record: dict, now: float):
             return None
         os.utime(path, (now + RETRY, now + RETRY))
         try:
-            pepfleet.request("PUT", f"/v1/donor/claims/{issue}", timeout=TIMEOUT)
+            answer = pepfleet.request("PUT", f"/v1/donor/claims/{issue}", timeout=TIMEOUT)
         except pepfleet.BrokerError as error:
             if error.status not in (403, 409):
                 return None
@@ -53,6 +57,10 @@ def renew(record: dict, now: float):
             return None
         due = time.time() + pepfleet.RENEW_EVERY
         os.utime(path, (due, due))
+        claimed_at = usage.claimed(issue, answer, record.get("worktree"))
+        current = pepfleet.read_claim(issue)
+        if claimed_at and current is not None and current.get("claimed_at") != claimed_at:
+            pepfleet.write_claim({**current, "claimed_at": claimed_at})
     return None
 
 

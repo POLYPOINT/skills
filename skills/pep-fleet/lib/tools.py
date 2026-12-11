@@ -13,10 +13,10 @@ import shutil
 import sys
 import time
 import unicodedata
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pepfleet
+import usage
 from pepfleet import BrokerError, FleetError, failure, run
 
 HOMEBREW_INSTALL = '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
@@ -58,12 +58,12 @@ TOOLS = [
          "feature": {"type": "integer", "minimum": 1,
                      "description": "A feature issue: take the next free task under it."}}}},
     {"name": "fleet_status",
-     "description": "Who the broker sees, where it is, and the claims this machine holds with their worktree and "
-                    "SSH key.",
+     "description": "Who the broker sees, where it is, the claims this machine holds with their worktree and SSH "
+                    "key, and the usage reports still to send.",
      "inputSchema": _NONE},
     {"name": "fleet_release",
-     "description": "Release a claim: the broker drops it, and its SSH key pair and local record go. The worktree "
-                    "stays.",
+     "description": "Release a claim: the broker drops it, its SSH key pair and local record go, and the Claude "
+                    "usage of the sessions that began in its worktree goes to the broker. The worktree stays.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issue"], "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."}}}},
 ]
@@ -462,6 +462,10 @@ class Fleet:
                 released = "released the claim again"
             except FleetError as release_error:
                 released = f"could not release the claim: {release_error}; run fleet_release with issue {issue}"
+            else:
+                claimed_at = usage.started_at(claimed)
+                if claimed_at:
+                    usage.keep(issue, claimed_at, time.time(), made.get("worktree"))
             pepfleet.forget_claim(issue)
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
@@ -500,10 +504,11 @@ class Fleet:
                           str(key)], timeout=60)
             if result.returncode:
                 raise FleetError(f"no SSH key: {failure(result)}")
+        claimed_at = usage.claimed(issue, claimed, str(worktree))
         pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
                               "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
-                              "taken_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                              "holder": claimed.get("holder")})
+                              "taken_at": pepfleet.stamp(time.time()), "holder": claimed.get("holder"),
+                              "claimed_at": claimed_at})
         pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
         return "\n".join([
             f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
@@ -560,22 +565,37 @@ class Fleet:
             stopped = f"; renewing stopped: {record['stopped']}" if record.get("stopped") else ""
             lines.append(f"#{record['issue']} {record.get('branch')}: worktree {worktree}{gone}, key "
                          f"{record.get('key')}, taken {record.get('taken_at')}{stopped}")
+        due = usage.pending()
+        if due:
+            lines.append("usage reports to send at the next start of a pep-fleet MCP server: " + "; ".join(
+                f"#{window['issue']} from {window['claimed_at']}"
+                + (f" ({window['error']})" if window.get("error") else "") for window in due))
         return "\n".join(lines), False
 
     def release(self, issue: int) -> tuple:
-        record = pepfleet.read_claim(issue)
+        record = pepfleet.read_claim(issue) or {}
+        answer = {}
         try:
-            pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
+            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
             outcome = f"released #{issue}"
         except BrokerError as error:
             if error.status not in (403, 409):
                 raise FleetError(f"the broker did not release #{issue}: {error}. The local record stays; try "
                                  "again.") from None
             outcome = f"the broker holds no claim of yours on #{issue}: {error.message}"
+        ended = time.time()
         gone = pepfleet.forget_claim(issue)
         self.store.forget(issue)
         lines = [outcome, "deleted the claim's record and SSH key pair" if gone else "no local record of the claim"]
-        if record and record.get("worktree"):
+        claimed_at = usage.started_at(answer) or usage.started_at(record)
+        if claimed_at:
+            # After forget_claim, which waits for a renewal in flight: the lease end it notes would undo this end.
+            usage.keep(issue, claimed_at, ended, record.get("worktree"))
+            lines.append("usage: " + usage.report(issue, claimed_at))
+        else:
+            lines.append("usage: not reported: the broker keeps no window for this claim, as for one taken before "
+                         "it kept them, and would refuse a report")
+        if record.get("worktree"):
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
