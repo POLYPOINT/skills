@@ -278,12 +278,15 @@ class Fleet:
                 say("vinculum", f"failed: {target} exists and is no git checkout; name another with checkout", True)
                 return False
             origin = git(target, "config", "--get", "remote.origin.url", check=False).stdout.strip()
-            if origin.rstrip("/") not in (url, url[:-len(".git")]):
+            if not pepfleet.is_clone_of(origin, repository):
                 say("vinculum", f"failed: {target} is a clone of {origin or 'nothing'}, not {url}; set its origin "
                     "to that URL or name another checkout", True)
                 return False
+            # A clone over SSH is the developer's own, with their own GitHub credentials for git and LFS. The read
+            # token would replace them, and LFS pushes from that checkout would fail.
+            own = pepfleet.GITHUB_SSH.fullmatch(origin) is not None
             changed = False
-            for key, values in settings:
+            for key, values in ([] if own else settings):
                 have = git(target, "config", "--get-all", key, check=False).stdout.splitlines()
                 if have != list(values):
                     git(target, "config", "--unset-all", key, check=False)
