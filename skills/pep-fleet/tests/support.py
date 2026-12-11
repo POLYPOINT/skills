@@ -182,13 +182,6 @@ class Sandbox:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-def json_or_none(raw: bytes):
-    try:
-        return json.loads(raw) if raw else None
-    except ValueError:
-        return None
-
-
 def rfc3339(seconds: float) -> str:
     moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
@@ -262,16 +255,14 @@ class FakeBroker:
         parsed = urllib.parse.urlsplit(handler.path)
         query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         length = int(handler.headers.get("Content-Length") or 0)
-        pushing = (method, parsed.path) == ("POST", "/v1/donor/push")
-        if pushing and (self.drop_push or (self.max_bundle is not None and length > self.max_bundle)):
-            self.cut(handler, method, parsed.path, query, length)
+        with self.lock:
+            self.requests.append({"method": method, "path": parsed.path, "query": query, "length": length,
+                                  "authorization": handler.headers.get("Authorization")})
+        if (method, parsed.path) == ("POST", "/v1/donor/push") and \
+                (self.drop_push or (self.max_bundle is not None and length > self.max_bundle)):
+            self.cut(handler, length)
             return
         body = handler.rfile.read(length) if length else b""
-        entry = {"method": method, "path": parsed.path, "query": query, "length": len(body),
-                 "authorization": handler.headers.get("Authorization"),
-                 "json": None if pushing else json_or_none(body)}
-        with self.lock:
-            self.requests.append(entry)
         status, answer = self.route(method, parsed.path, query, body)
         self.answer(handler, status, answer)
 
@@ -286,12 +277,9 @@ class FakeBroker:
         handler.end_headers()
         handler.wfile.write(data)
 
-    def cut(self, handler, method: str, path: str, query: dict, length: int) -> None:
+    def cut(self, handler, length: int) -> None:
         """A push read in part: refused as Go's http.MaxBytesReader and closeWriteAndWait do, or dropped."""
         handler.rfile.read(min(length, 64 * 1024))
-        with self.lock:
-            self.requests.append({"method": method, "path": path, "query": query, "length": length, "json": None,
-                                  "authorization": handler.headers.get("Authorization")})
         handler.close_connection = True
         if self.drop_push:
             return  # the close with the body unread resets the connection
