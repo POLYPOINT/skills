@@ -295,6 +295,18 @@ class ReleaseTest(UsageCase):
         self.assertEqual(self.broker.seen("POST", USAGE), [])
         self.assertEqual(usage.windows(), [])
 
+    def test_a_release_after_the_lease_lapsed_reports_no_later_than_the_lapse(self):
+        lapsed = self.claimed + 1800
+        self.hold_claim(until=lapsed)
+        self.session(self.worktree).reply(60, usage=tokens(1)).reply(2400, usage=tokens(100)).save()
+        [line] = usage.report_ended()
+        self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn(f"usage: reported already, up to {stamp(lapsed)}", text)
+        self.assertEqual([body["models"][OPUS]["input"] for body in self.sent()], [1])
+        self.assertEqual(self.window()["until"], stamp(lapsed))
+
     def test_a_release_the_broker_answers_403_still_reports_the_window_it_knows(self):
         self.hold_claim()
         self.broker.claims.discard(7)

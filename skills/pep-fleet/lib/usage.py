@@ -226,9 +226,11 @@ def claimed(issue: int, answer: dict, worktree: str | None = None) -> str | None
     return claimed_at
 
 
-def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None) -> None:
+def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None, ending: bool = False) -> None:
     """Note a window with its end, and its worktree when given. A window the issue began earlier ended by the time
-    this one began, since the broker begins one only after the last one's release or lapse."""
+    this one began, since the broker begins one only after the last one's release or lapse. An ending, such as a
+    release, moves no end it knows later: the broker's window ends at the lease's end or the release, whichever
+    comes first."""
     begun = parse_time(claimed_at)
 
     def edit(found: list) -> None:
@@ -244,7 +246,8 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None)
             window = {"issue": issue, "claimed_at": claimed_at, "worktree": None, "until": None,
                       "reported_until": None, "reported_at": None, "refused": None, "error": None}
             found.append(window)
-        window["until"] = pepfleet.stamp(until)
+        known = parse_time(window["until"]) if ending and window["until"] else until
+        window["until"] = pepfleet.stamp(min(until, known))
         if worktree:
             window["worktree"] = str(worktree)
 

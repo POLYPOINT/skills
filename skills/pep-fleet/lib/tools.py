@@ -593,7 +593,7 @@ class Fleet:
         claimed_at = usage.started_at(answer) or usage.started_at(record)
         if claimed_at:
             # After forget_claim, which waits for a renewal in flight: the lease end it notes would undo this end.
-            usage.keep(issue, claimed_at, ended, record.get("worktree"))
+            usage.keep(issue, claimed_at, ended, record.get("worktree"), ending=True)
             lines.append("usage: " + usage.report(issue, claimed_at))
         else:
             lines.append("usage: not reported: the broker keeps no window for this claim, as for one taken before "
