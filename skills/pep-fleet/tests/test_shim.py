@@ -127,13 +127,12 @@ class ShimPathHookTest(FleetCase):
         super().setUp()
         self.env_file = self.box.root / "claude-env"
 
-    def hook(self, root=ROOT, **env):
-        variables = dict(os.environ, CLAUDE_ENV_FILE=str(self.env_file), CLAUDE_PLUGIN_ROOT=str(root), **env)
+    def hook(self, root=ROOT):
+        variables = dict(os.environ, CLAUDE_ENV_FILE=str(self.env_file), CLAUDE_PLUGIN_ROOT=str(root))
         result = subprocess.run([sys.executable, str(SHIM_PATH)], input="{}", env=variables, capture_output=True,
                                 text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
-        return result
 
     def sourced_gh(self):
         script = f"source {shlex.quote(str(self.env_file))} && command -v gh"
