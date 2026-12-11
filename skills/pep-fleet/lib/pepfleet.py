@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import fcntl
+import http.client as httpclient
 import json
 import os
 import re
@@ -46,12 +47,15 @@ RENEW_EVERY = 2 * 3600
 NO_SERVER = ("no pep-fleet MCP server runs on this machine: start a Claude Code session with the pep-fleet plugin, "
              "which starts one")
 
-_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _broker = None  # this process's broker URL, once found
 
 
 class FleetError(Exception):
     """A failure, in one line for the developer."""
+
+
+class Dropped(ConnectionError):
+    """The connection closed while a request went out or before its answer came, and no answer came."""
 
 
 class BrokerError(FleetError):
@@ -292,15 +296,39 @@ def tailnet_login(status: dict) -> str | None:
 
 def http(method: str, url: str, body: bytes | None = None, headers=None, timeout: float = REQUEST_SECONDS,
          proxies: bool = False):
-    """(status, body) of an HTTP request. The broker is on the tailnet, so its requests bypass any proxy."""
-    request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
-    opener = urllib.request.build_opener() if proxies else _NO_PROXY
+    """(status, body) of an HTTP request: URLError when no connection is made, Dropped when the connection closes
+    without an answer. The broker is on the tailnet, so its requests bypass any proxy."""
+    if proxies:
+        request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+        try:
+            with urllib.request.build_opener().open(request, timeout=timeout) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, error.read()
+    parts = urllib.parse.urlsplit(url)
+    kind = httpclient.HTTPSConnection if parts.scheme == "https" else httpclient.HTTPConnection
+    connection = kind(parts.hostname, parts.port, timeout=timeout)
     try:
-        with opener.open(request, timeout=timeout) as response:
+        try:
+            connection.connect()
+        except OSError as error:
+            raise urllib.error.URLError(error) from None
+        target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+        broke = None
+        try:
+            connection.request(method, target, body=body, headers=dict(headers or {}))
+        except (BrokenPipeError, ConnectionResetError) as error:
+            # The broker refuses a body it has not read whole, a bundle too large, with an answer before it closes:
+            # that answer is the reason, the broken pipe is not.
+            broke = error
+        try:
+            response = connection.getresponse()
             return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        with error:
-            return error.code, error.read()
+        except (ConnectionError, httpclient.HTTPException) as error:
+            raise Dropped(str(broke or error)) from None
+    finally:
+        connection.close()
 
 
 def json_or_none(raw: bytes):
@@ -398,6 +426,9 @@ def request(method: str, path: str, query=None, body: bytes | None = None, conte
             if attempt == 0 and not os.environ.get("PEP_FLEET_BROKER"):
                 continue
             raise FleetError(f"the broker at {base} does not answer: {error.reason}") from None
+        except Dropped:
+            size = f" to a request of {len(body) / 2 ** 20:.1f} MiB" if body and len(body) >= 2 ** 20 else ""
+            raise FleetError(f"the broker at {base} closed the connection without an answer{size}") from None
         except OSError as error:
             raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
     answer = json_or_none(raw)
