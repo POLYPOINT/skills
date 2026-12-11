@@ -15,13 +15,15 @@ Restart Claude Code, then ask it to run `fleet_setup`.
 
 ## Tools
 
-| Tool              | What it does                                                                                                                                                                                                                          |
-| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing. One line per step: present, installed or failed. |
-| `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers.                       |
-| `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature, and makes its worktree beside the checkout.                                       |
-| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                             |
-| `fleet_release`   | Releases a claim and deletes its SSH key pair. The worktree stays.                                                                                                                                                                    |
+| Tool              | What it does                                                                                                                                                                                                                                                                                                                                      |
+| :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fleet_setup`     | Checks Homebrew, Tailscale, a Docker engine, gh, git-lfs, the `vinculum` checkout (default `~/repos/vinculum`, or `PEP_FLEET_CHECKOUT`) and mise, and installs only what is missing. One line per step: present, installed or failed.                                                                                                             |
+| `fleet_health`    | One PASS or FAIL line per check: tailnet login, broker, tool versions against the checkout's pin, `docker info`, free disk, a clean checkout on `main`, a read token. Then the capabilities the machine offers.                                                                                                                                   |
+| `fleet_take_task` | Claims a task through the broker, with no argument the next free one, with `issue` that issue, with `feature` the next free one under that feature. Makes its worktree beside the checkout, from the issue's base branch, and a fresh SSH key pair for a new claim. Answers with the prompt that starts the checkout's `task` skill on the claim. |
+| `fleet_status`    | Who the broker sees you as, where it is, and your claims with their worktree and SSH key.                                                                                                                                                                                                                                                         |
+| `fleet_release`   | Releases a claim, says what the broker does with the issue next, and deletes the claim's SSH key pair. The worktree stays.                                                                                                                                                                                                                        |
+
+A SessionStart hook puts the plugin's `shims/` ahead of PATH for the session's Bash commands, and a PostToolUse hook renews the lease of the claim whose worktree the session works in.
 
 A PostToolUse hook renews the lease of the claim whose worktree the session works in.
 
@@ -30,10 +32,11 @@ A PostToolUse hook renews the lease of the claim whose worktree the session work
 The broker mints every token; the MCP server keeps them in memory and hands them out over a socket only you can open. Nothing is written to disk.
 
 - `git-credential-pepfleet` gives git a read-only token for github.com, for clones and fetches.
-- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>` sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces.
+- `git-remote-pepfleet` pushes: a task worktree's push URL is `pepfleet::<issue>`, so `git push origin <branch>`, or `git push origin HEAD` on the branch, sends a bundle of the branch to the broker, which pushes it. `--force-with-lease` forces. A refused push says the broker's reason, a bundle over its size limit included.
+- `shims/gh` runs gh with the claim's token in a claim's worktree, so the PR and issue calls act as the fleet App and never with your saved gh login. Without the token it exits 1 and gh does not run. A `GH_TOKEN` you set, and any directory outside a claim's worktree, get gh unchanged.
 - `pep-fleet-token github [--issue <n>]` and `pep-fleet-token ado` print a token, for `GH_TOKEN` and the like.
 
-Each of them needs a running Claude Code session with the plugin, which runs the MCP server.
+Each of them needs a running Claude Code session with the plugin, which runs the MCP server. Claude Code puts the plugin's `bin/` on PATH after your own directories, so the gh shim comes in through the SessionStart hook instead; in a terminal of your own, put `shims/` ahead of PATH yourself.
 
 ## State
 

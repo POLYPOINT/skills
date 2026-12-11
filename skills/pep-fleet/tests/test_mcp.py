@@ -1,12 +1,13 @@
 """The MCP server as Claude Code runs it: the handshake, the tool list and calls, and the token socket."""
 
+import json
 import os
 import stat
 import subprocess
 import sys
 import unittest
 
-from tests.support import BIN, FleetCase, ServerProcess, pepfleet
+from tests.support import BIN, ROOT, FleetCase, ServerProcess, pepfleet
 
 
 class ServerTest(FleetCase):
@@ -21,7 +22,8 @@ class ServerTest(FleetCase):
         self.assertEqual(answer["id"], 1)
         result = answer["result"]
         self.assertEqual(result["protocolVersion"], "2025-06-18")
-        self.assertEqual(result["serverInfo"], {"name": "pep-fleet", "version": "0.1.0"})
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual(result["serverInfo"], {"name": "pep-fleet", "version": manifest["version"]})
         self.assertIn("tools", result["capabilities"])
         answer = self.server.ask(2, "initialize", {"protocolVersion": "2099-01-01"})
         self.assertEqual(answer["result"]["protocolVersion"], "2025-11-25")
