@@ -23,7 +23,7 @@ Restart Claude Code, then ask it to run `fleet_setup`.
 | `fleet_status`    | Who the broker sees you as, where it is, your claims with their worktree and SSH key, and the usage reports still to send.                                                                                                                                                                                                                                                         |
 | `fleet_release`   | Releases a claim, says what the broker does with the issue next, deletes the claim's SSH key pair and sends the broker what the claim's sessions spent ("Usage reports" below). The worktree stays.                                                                                                                                                                                |
 
-Two SessionStart hooks prepare the session's Bash commands: one puts the plugin's `shims/` ahead of PATH, the other puts the toolchain mise resolves on PATH, with `JAVA_HOME` and the other variables of `mise env`, when the session starts in the checkout or in a claim's worktree, and leaves every other directory alone. A PostToolUse hook renews the lease of the claim whose worktree the session works in, and notes the lease's new end for the usage report.
+Two SessionStart hooks prepare the session's Bash commands: one puts the plugin's `shims/` ahead of PATH, the other puts the toolchain mise resolves on PATH, with `JAVA_HOME` and the other variables of `mise env`, when the session starts in the checkout or in a claim's worktree, and leaves every other directory alone. A PostToolUse hook renews the lease of the claim whose worktree the session works in, and notes the lease's new end for the usage report. After the task skill's `claim.py release` it notes the release as the claim's end and renews that claim no more.
 
 ## Tokens and git
 
@@ -39,7 +39,7 @@ Each of them needs a running Claude Code session with the plugin, which runs the
 
 ## Usage reports
 
-A task on your Mac runs on your own Claude account, so the fleet learns what it cost only from this plugin. `fleet_release` sums what the claim's sessions spent and sends it to the broker. A claim that ended without a release, because its lease ran out or the Mac was off, gets its report at the next start of the MCP server, in the background, as long as Claude Code still keeps the transcripts (30 days by default).
+A task on your Mac runs on your own Claude account, so the fleet learns what it cost only from this plugin. `fleet_release` sums what the claim's sessions spent and sends it to the broker. A claim that ended without `fleet_release`, because `claim.py release` released it, its lease ran out or the Mac was off, gets its report at the next start of the MCP server after its end, in the background, as long as Claude Code still keeps the transcripts (30 days by default).
 
 The report is `POST /v1/donor/claims/<issue>/usage` with this JSON and nothing else:
 
@@ -52,7 +52,7 @@ The report is `POST /v1/donor/claims/<issue>/usage` with this JSON and nothing e
 
 Only counts, times and model ids leave the Mac: no prompt, text, path, file name or session id.
 
-What counts is each assistant message, from the claim's start to its release, or for a lapsed claim to the end of its lease, of every session that began in the claim's worktree or a directory below it. Such a session counts with its subagents, wherever they and it work later. Claude Code writes a message once per content block, and each message counts once. A message without usage, or of a model that is no Claude model id, such as Claude Code's `<synthetic>`, does not count. A transcript older than the 1-hour cache splits no cache writes, and they count as 5-minute.
+What counts is each assistant message, from the claim's start to its release by `fleet_release` or `claim.py release`, whichever came first, or for a lapsed claim to the end of its lease, of every session that began in the claim's worktree or a directory below it. Such a session counts with its subagents, wherever they and it work later. Claude Code writes a message once per content block, and each message counts once. A message without usage, or of a model that is no Claude model id, such as Claude Code's `<synthetic>`, does not count. A transcript older than the 1-hour cache splits no cache writes, and they count as 5-minute. The plugin learns of a `claim.py release` from the line claim.py prints: one whose output the session does not get back, such as one sent to `/dev/null` or run in the background, does not end the sum, and a later `fleet_release` or the lease's end does.
 
 What the sum misses:
 

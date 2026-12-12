@@ -7,6 +7,7 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
     issue, claimed_at   the window, as the broker's claim answer named it
     worktree            the claim's worktree
     until               the window's end as this machine knows it: the lease's end claim.py named, or the release
+                        by fleet_release or by a `claim.py release` the hook saw, whichever came first
     reported_until      the until of the span the broker took a report on
     reported_at         when it took it
     refused             the broker's refusal of a report, which sending it again would not change

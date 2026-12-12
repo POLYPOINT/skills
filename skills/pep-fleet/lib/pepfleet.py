@@ -21,6 +21,7 @@ Runs on the macOS system Python 3.9.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import fcntl
 import http.client as httpclient
 import json
@@ -155,16 +156,26 @@ def renew_due(n: int, at: float) -> None:
     os.utime(path, (at, at))
 
 
-def forget_claim(n: int) -> list:
-    """Delete the claim's record, its renew time and its key pair; the paths deleted. It waits for the lock the hook
-    holds on the renew time while it renews, so a renewal in flight writes no record back after the deletion."""
+@contextlib.contextmanager
+def renew_lock(n: int):
+    """Hold the lock the hook holds on claim n's renew time while it renews, once a renewal in flight is done. A
+    claim without a renew time has no renewal to wait for."""
     try:
         lock = os.open(renew_file(n), os.O_RDONLY)
     except FileNotFoundError:
-        lock = None
+        yield
+        return
     try:
-        if lock is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def forget_claim(n: int) -> list:
+    """Delete the claim's record, its renew time and its key pair; the paths deleted. It waits for a renewal in
+    flight, so that renewal writes no record back after the deletion."""
+    with renew_lock(n):
         key = key_file(n)
         gone = []
         for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
@@ -174,9 +185,6 @@ def forget_claim(n: int) -> list:
             except FileNotFoundError:
                 pass
         return gone
-    finally:
-        if lock is not None:
-            os.close(lock)
 
 
 def within(directory: str, root: str) -> bool:

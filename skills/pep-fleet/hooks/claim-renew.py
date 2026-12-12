@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PostToolUse hook: renew the lease of the claim whose worktree the session works in.
+"""PostToolUse hook: renew the lease of the claim whose worktree the session works in, and end the claim a
+`claim.py release` released.
 
 A claim's lease lasts four hours. After a tool call in a task worktree fleet_take_task made, the hook asks the
 broker to renew that claim once two hours or less of the lease are left, as the fleet's own hook does. The mtime of
@@ -10,6 +11,12 @@ minutes later, not at every call.
 A renewal also moves the end of the claim's window in the usage state to the lease's new end (lib/usage.py), so a
 claim that lapses later is reported up to there.
 
+After a Bash call whose `claim.py release` printed claim.py's line that it released #<n>, or found no claim ref of
+n to release, the hook ends the claim's window at the call's end, as the broker did, and the claim's renewals. The
+line names the issue, so the session may work anywhere. A release whose output the session does not get back, sent
+to /dev/null or run in the background, is missed: its window runs to a later fleet_release or the lease's end. The
+end waits for a renewal in flight, whose lease end would undo it.
+
 A refusal (the claim is no longer this person's, or its issue stopped the work) ends the renewals and tells the
 session once. The hook never blocks a tool call: it exits 0 whatever happens.
 """
@@ -17,6 +24,7 @@ session once. The hook never blocks a tool call: it exits 0 whatever happens.
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 
@@ -29,6 +37,10 @@ RETRY = 10 * 60
 TIMEOUT = 20
 REFUSED = ("The broker refused to renew the claim on #{issue}: {why}. Before you go on, read \"When the claim is "
            "taken\" and \"Exit codes\" in the checkout's _fleet/skills/planning/claims.md.")
+RELEASE = re.compile(r"\bclaim\.py\b.*\brelease\b", re.S)
+# claim.py's last line after a release through the broker, which adds who goes on with an open issue, or after a
+# release of no claim ref, which ends the broker's window too.
+RELEASED = re.compile(r"#(\d+): (?:released(?:\. .+)?|there is no claim ref, nothing to release)")
 
 
 def renew(record: dict, now: float):
@@ -43,6 +55,9 @@ def renew(record: dict, now: float):
             return None  # another tool call's hook renews it now
         if os.stat(path).st_mtime > now:
             return None
+        current = pepfleet.read_claim(issue)
+        if current is not None and current.get("stopped"):
+            return None  # a claim.py release noted since the record was read
         os.utime(path, (now + RETRY, now + RETRY))
         try:
             answer = pepfleet.request("PUT", f"/v1/donor/claims/{issue}", timeout=TIMEOUT)
@@ -64,17 +79,50 @@ def renew(record: dict, now: float):
     return None
 
 
+def released(event: dict) -> set:
+    """The issues whose claims a Bash call's `claim.py release` released, by the line claim.py printed for each."""
+    given = event.get("tool_input")
+    command = given.get("command") if isinstance(given, dict) else None
+    if not isinstance(command, str) or not RELEASE.search(command):
+        return set()
+    response = event.get("tool_response")
+    stdout = response.get("stdout") if isinstance(response, dict) else response
+    if not isinstance(stdout, str):
+        return set()
+    matches = (RELEASED.fullmatch(line.strip()) for line in stdout.splitlines())
+    return {int(match[1]) for match in matches if match}
+
+
+def end(issue: int, now: float) -> None:
+    """End the window of the claim on the issue at now, and its renewals: the window its record names, else the
+    issue's latest one this machine knows."""
+    with pepfleet.renew_lock(issue):  # a renewal in flight notes its lease's end, which would undo this end
+        record = pepfleet.read_claim(issue)
+        claimed_at = usage.started_at(record)
+        if claimed_at is None:
+            begun = [window["claimed_at"] for window in usage.windows()
+                     if window["issue"] == issue and pepfleet.parse_time(window["claimed_at"]) <= now]
+            claimed_at = max(begun, key=pepfleet.parse_time, default=None)
+        if claimed_at is not None:
+            usage.keep(issue, claimed_at, now, (record or {}).get("worktree"), ending=True)
+        if record is not None and not record.get("stopped"):
+            pepfleet.write_claim({**record, "stopped": f"claim.py release released it at {pepfleet.stamp(now)}"})
+
+
 def main(stream) -> None:
     event = json.load(stream)
     if not isinstance(event, dict) or event.get("hook_event_name", "PostToolUse") != "PostToolUse":
         return
+    now = time.time()
+    for issue in released(event):
+        end(issue, now)
     cwd = event.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         return
     record = pepfleet.claim_for(cwd)
     if record is None or record.get("stopped"):
         return
-    text = renew(record, time.time())
+    text = renew(record, now)
     if text:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
 
