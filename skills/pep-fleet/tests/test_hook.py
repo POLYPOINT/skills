@@ -1,7 +1,6 @@
 """hooks/claim-renew.py: a tool call in a claim's worktree renews the claim through the broker when it is due."""
 
 import fcntl
-import importlib.util
 import json
 import subprocess
 import sys
@@ -9,7 +8,7 @@ import threading
 import time
 import unittest
 
-from tests.support import HOOK, FleetCase, pepfleet
+from tests.support import HOOK, FleetCase, load_script, pepfleet
 
 
 class HookTest(FleetCase):
@@ -68,9 +67,7 @@ class HookTest(FleetCase):
         self.assertEqual(len(self.renews()), 1)
 
     def test_a_release_while_the_renewal_is_in_flight_stays_released(self):
-        spec = importlib.util.spec_from_file_location("claim_renew", HOOK)
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
+        hook = load_script(HOOK)
         record = pepfleet.read_claim(7)
         self.broker.claims.discard(7)
         pepfleet.forget_claim(7)  # the release, after the hook read the record and before the broker refused

@@ -175,15 +175,18 @@ def forget_claim(n: int) -> list:
             os.close(lock)
 
 
+def within(directory: str, root: str) -> bool:
+    """Whether directory is root or lies under it, symlinks resolved."""
+    here, root = os.path.realpath(directory), os.path.realpath(root)
+    return here == root or here.startswith(root + os.sep)
+
+
 def claim_for(directory: str) -> dict | None:
     """The claim whose worktree, at the path its record names, holds the directory."""
-    here = os.path.realpath(directory)
     for record in claims():
         worktree = record.get("worktree")
-        if isinstance(worktree, str):
-            root = os.path.realpath(worktree)
-            if here == root or here.startswith(root + os.sep):
-                return record
+        if isinstance(worktree, str) and within(directory, worktree):
+            return record
     return None
 
 
@@ -216,13 +219,14 @@ def claim_at(directory: str) -> int | None:
 
 def tool_env(extra_path=(), extra_env=None) -> dict:
     """The environment of the plugin's subprocesses: bin/ first on PATH, so git finds the credential and remote
-    helpers, and no prompt, so a missing credential fails instead of waiting."""
+    helpers, and no prompt, so a missing credential fails instead of waiting. A None in extra_env drops that
+    variable."""
     env = dict(os.environ)
     parts = [str(BIN), *[part for part in env.get("PATH", "").split(os.pathsep) if part], *extra_path]
     env["PATH"] = os.pathsep.join(parts)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.update(extra_env or {})
-    return env
+    return {name: value for name, value in env.items() if value is not None}
 
 
 def which(command: str, extra_path=()) -> str | None:

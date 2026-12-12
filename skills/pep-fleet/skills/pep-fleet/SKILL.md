@@ -2,7 +2,7 @@
 name: pep-fleet
 description: Use when a developer wants to take a PEP fleet task on their own Mac, set the Mac up for fleet tasks, check whether it is ready, claim the next free task, a named issue or the next task under a feature, list the claims it holds or release one. Says which pep-fleet MCP tool to call, fleet_setup, fleet_health, fleet_take_task, fleet_status or fleet_release, and in which order.
 metadata:
-  version: '0.2.0'
+  version: '0.3.0'
 ---
 
 # pep-fleet

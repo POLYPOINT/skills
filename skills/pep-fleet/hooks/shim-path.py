@@ -26,7 +26,8 @@ def main() -> None:
         text = ""
     if line in text.splitlines(keepends=True):
         return
-    with open(target, "a") as stream:  # other hooks append to the file too
+    # Other hooks append to the file too, the toolchain hook with what mise env loads: created for its owner alone.
+    with open(os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as stream:
         stream.write(("\n" if text and not text.endswith("\n") else "") + line)
 
 

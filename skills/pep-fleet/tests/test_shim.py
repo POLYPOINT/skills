@@ -37,6 +37,7 @@ class ShimTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
+        self.box.fake("mise")  # a take runs mise install in the worktree
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertFalse(failed, text)
         self.worktree = Path(pepfleet.read_claim(7)["worktree"])
