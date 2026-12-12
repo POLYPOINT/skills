@@ -25,6 +25,14 @@ class LfsAgentTest(unittest.TestCase):
             {"event": "terminate"})
         self.assertEqual((code, answers), (0, [{}, {"event": "complete", "oid": OID}]))
 
+    def test_an_upload_to_another_remote_fails_at_init(self):
+        code, answers = self.talk({"event": "init", "operation": "upload", "remote": "mine", "concurrent": False,
+                                   "concurrenttransfers": 1}, {"event": "terminate"})
+        self.assertEqual(code, 0)
+        self.assertIn("mine would get the commits without them", answers[0]["error"]["message"])
+        self.assertEqual(self.talk({"event": "init", "operation": "upload", "remote": "pepfleet::7"},
+                                   {"event": "terminate"}), (0, [{}]))
+
     def test_a_download_is_an_error_for_its_oid(self):
         code, answers = self.talk({"event": "init", "operation": "download", "remote": "origin"},
                                   {"event": "download", "oid": OID, "size": 12, "action": None},
