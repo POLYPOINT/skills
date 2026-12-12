@@ -207,6 +207,18 @@ class TakeTaskTest(FleetCase):
         self.assertIsNone(pepfleet.read_claim(7))
         self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
 
+    def test_a_broker_without_a_result_keeps_a_claim_this_machine_held(self):
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.omit = {"session", "base_branch", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed", text)
+        self.assertIn("the broker is older than this plugin", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).exists())
+
     def test_a_broker_without_a_base_branch_starts_from_main(self):
         self.broker.omit = {"base_branch"}
         text, failed = self.take(issue=7)

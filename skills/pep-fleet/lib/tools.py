@@ -459,6 +459,7 @@ class Fleet:
             issue, title, url = task.get("issue"), task.get("title"), task.get("url")
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
+        held = pepfleet.read_claim(issue) is not None  # taken on this machine before, maybe in a session at work
         try:
             claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None},
                                        timeout=CLAIM_SECONDS)
@@ -467,8 +468,9 @@ class Fleet:
         except FleetError as error:
             raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
-        # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work.
-        renewed = claimed.get("result") == "renewed"
+        # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work. A
+        # broker older than the result field renews one without saying so: a claim this machine held counts as renewed.
+        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and held)
         made = {}
         try:
             return self._prepare(checkout, issue, title, url, claimed, renewed, made), False
