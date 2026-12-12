@@ -145,6 +145,23 @@ class HookTest(FleetCase):
         self.assertEqual(pepfleet.read_claim(7)["stopped"], f"claim.py release released it at {released_at}")
         self.assertEqual(self.renews(), [])
 
+    def test_a_claim_taken_again_since_the_brokers_release_keeps_its_window_and_its_renewals(self):
+        self.hold_window()
+        self.due(3600)
+        now = int(time.time())
+        released_at, taken_at = stamp(now - 600), stamp(now - 300)
+        # Another session on this machine took #7 again while the releasing Bash call ran on.
+        usage.keep(7, taken_at, now + 4 * 3600, str(self.worktree))
+        pepfleet.write_claim({**pepfleet.read_claim(7), "claimed_at": taken_at})
+        self.ran(RELEASE, {"stdout": f"{RELEASED_AT.format(n=7, time=released_at)}\n"
+                                     f"{FakeBroker.RELEASED.format(n=7)}\n", "stderr": "", "interrupted": False})
+        self.assertEqual(self.until(), released_at)
+        self.assertEqual(self.until(taken_at), stamp(now + 4 * 3600))
+        self.assertNotIn("stopped", pepfleet.read_claim(7))
+        self.due(-1)
+        self.hook()
+        self.assertEqual(len(self.renews()), 1)
+
     def test_released_ends_each_claim_at_its_brokers_release_time_no_later_than_now_else_at_now(self):
         hook = load_script(HOOK)
         now = pepfleet.parse_time("2026-12-12T16:00:00Z")

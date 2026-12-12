@@ -112,10 +112,13 @@ def released(event: dict, now: float) -> dict:
 
 def end(issue: int, at: float) -> None:
     """End the window of the claim on the issue at the time at, and its renewals: the window its record names, else
-    the issue's latest one this machine knows that began by then."""
+    the issue's latest one this machine knows that began by then. A record whose window began after at belongs to a
+    claim taken again on this machine since the release, which the release did not end."""
     with pepfleet.renew_lock(issue):  # a renewal in flight notes its lease's end, which would undo this end
         record = pepfleet.read_claim(issue)
         claimed_at = usage.started_at(record)
+        if claimed_at is not None and pepfleet.parse_time(claimed_at) > at:
+            record = claimed_at = None
         if claimed_at is None:
             begun = [window["claimed_at"] for window in usage.windows()
                      if window["issue"] == issue and pepfleet.parse_time(window["claimed_at"]) <= at]
