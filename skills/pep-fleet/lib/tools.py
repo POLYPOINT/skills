@@ -613,7 +613,7 @@ class Fleet:
             if result.returncode:
                 raise FleetError(f"no SSH key: {failure(result)}")
         # Under the renew lock the hook's end() and forget_claim take, made if missing so that it holds: a release
-        # noted since the broker's answer keeps its window's end, and its record stopped or gone.
+        # noted since the broker's answer leaves the claim's record stopped or gone.
         with pepfleet.renew_lock(issue, create=True):
             claimed_at = usage.claimed(issue, claimed, str(worktree))
             released = usage.released(issue, claimed_at)

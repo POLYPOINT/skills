@@ -2,26 +2,21 @@
 
 import collections
 import fcntl
-import json
 import os
 import shutil
 import socket
 import stat
-import subprocess
-import sys
 import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import (HOOK, LOGIN, PINS, FakeBroker, FleetCase, load_script, pepfleet, server, session_of, stamp,
-                           tools, usage)
+from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, server,
+                           session_of, stamp, tools, usage)
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
-RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
-USAGE = "/v1/donor/claims/7/usage"
 
 
 class HealthTest(FleetCase):
@@ -529,10 +524,8 @@ class ReleaseDuringTakeTest(FleetCase):
         self.assertTrue(before <= pepfleet.parse_time(self.ended) <= time.time(), self.ended)
 
     def hook(self, fields=None):
-        event = {"hook_event_name": "PostToolUse", "session_id": "s", "cwd": str(self.worktree), "tool_name": "Bash",
-                 **(fields or {})}
-        result = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(event), capture_output=True, text=True,
-                                timeout=60)
+        result = run_hook({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": str(self.worktree),
+                           "tool_name": "Bash", **(fields or {})})
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
 
     def assert_told_released(self, text):
@@ -563,7 +556,7 @@ class ReleaseDuringTakeTest(FleetCase):
 
     def test_a_fleet_release_after_the_takes_renewal_keeps_its_end_and_no_record_comes_back(self):
         self.hold()
-        self.broker.refuse[("POST", USAGE)] = (502, "could not record the report; send it again")
+        self.broker.refuse[("POST", "/v1/donor/claims/7/usage")] = (502, "could not record the report; send it again")
         text, failed = self.take_racing(self.fleet_release)
         self.assertFalse(failed, text)
         self.assertEqual(self.broker.windows[7], [self.claimed_at])
@@ -634,7 +627,6 @@ class ReleaseDuringTakeTest(FleetCase):
 
     def test_a_fleet_release_while_the_take_writes_waits_and_deletes_what_it_wrote(self):
         self.hold()
-        self.ended = None
         text, failed = self.released_while_writing(self.fleet_release)
         self.assertFalse(failed, text)
         self.assertIn("Start Claude Code", text)

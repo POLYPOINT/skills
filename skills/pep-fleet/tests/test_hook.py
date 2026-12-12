@@ -4,16 +4,12 @@
 import fcntl
 import json
 import os
-import subprocess
-import sys
 import threading
 import time
 import unittest
 from unittest import mock
 
-from tests.support import HOOK, FakeBroker, FleetCase, load_script, pepfleet, stamp, usage
-
-RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+from tests.support import HOOK, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, stamp, usage
 
 
 class HookTest(FleetCase):
@@ -31,9 +27,7 @@ class HookTest(FleetCase):
     def hook(self, cwd=None, event=None):
         event = event if event is not None else {"hook_event_name": "PostToolUse", "session_id": "s",
                                                  "cwd": str(cwd or self.worktree / "apis"), "tool_name": "Bash"}
-        data = event if isinstance(event, str) else json.dumps(event)
-        result = subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True,
-                                timeout=60)
+        result = run_hook(event)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
