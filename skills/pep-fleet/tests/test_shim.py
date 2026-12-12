@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from tests.support import ROOT, FleetCase, ServerProcess, pepfleet
 
@@ -34,10 +35,12 @@ exit 1
 class ShimTest(FleetCase):
     def setUp(self):
         super().setUp()
-        self.worktree = self.box.root / "repos" / "work-7-tidy-up"
-        (self.worktree / "apis").mkdir(parents=True)
-        pepfleet.write_claim({"issue": 7, "branch": "7-tidy-up", "worktree": str(self.worktree)})
-        self.broker.claims.add(7)
+        self.box.make_github()
+        self.box.clone()
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.worktree = Path(pepfleet.read_claim(7)["worktree"])
+        self.taken = len(self.tokens())  # the take's own token, for the issue's title
         self.brew = self.box.root / "brew"
         self.brew.mkdir()
         self.real = self.write(self.brew / "gh", REAL.format(python=sys.executable))
@@ -54,7 +57,7 @@ class ShimTest(FleetCase):
     def gh(self, cwd=None, path=None, **env):
         variables = dict(os.environ, PATH=os.pathsep.join(path or [str(SHIMS), str(self.brew), os.environ["PATH"]]),
                          **env)
-        return subprocess.run(["gh", "pr", "view", "--json", "number"], cwd=cwd or self.worktree / "apis",
+        return subprocess.run(["gh", "pr", "view", "--json", "number"], cwd=cwd or self.worktree / "_fleet",
                               env=variables, capture_output=True, text=True, timeout=120)
 
     def ran(self, result):
@@ -64,26 +67,73 @@ class ShimTest(FleetCase):
     def tokens(self):
         return self.broker.seen("POST", "/v1/donor/token")
 
+    def asked(self):
+        """The token requests since the take."""
+        return [entry["query"] for entry in self.tokens()[self.taken:]]
+
+    def move(self):
+        """The worktree, moved with `git worktree move`."""
+        moved = self.box.root / "elsewhere" / "work-7"
+        moved.parent.mkdir()
+        self.box.git("worktree", "move", str(self.worktree), str(moved), cwd=self.box.checkout)
+        return moved
+
     def test_in_a_claims_worktree_gh_runs_with_the_claims_token(self):
         self.serve()
         run = self.ran(self.gh())
-        self.assertEqual(run, {"gh": str(self.real), "args": ["pr", "view", "--json", "number"], "token": "tok-7-1"})
-        self.assertEqual([entry["query"] for entry in self.tokens()], [{"kind": "github", "issue": "7"}])
+        self.assertEqual(run, {"gh": str(self.real), "args": ["pr", "view", "--json", "number"],
+                               "token": f"tok-7-{self.broker.minted}"})
+        self.assertEqual(self.asked(), [{"kind": "github", "issue": "7"}])
+
+    def test_a_worktree_moved_elsewhere_runs_gh_with_the_claims_token(self):
+        moved = self.move()
+        self.assertEqual(pepfleet.read_claim(7)["worktree"], str(self.worktree))
+        self.serve()
+        self.assertEqual(self.ran(self.gh(cwd=moved / "_fleet"))["token"], f"tok-7-{self.broker.minted}")
+        self.assertEqual(self.asked(), [{"kind": "github", "issue": "7"}])
+
+    def test_a_repository_nested_in_the_worktree_runs_gh_with_the_claims_token(self):
+        nested = self.worktree / "_fleet" / "nested"
+        self.box.git("init", "-q", str(nested))
+        self.serve()
+        self.assertEqual(self.ran(self.gh(cwd=nested))["token"], f"tok-7-{self.broker.minted}")
 
     def test_an_empty_gh_token_is_no_token(self):
         self.serve()
-        self.assertEqual(self.ran(self.gh(GH_TOKEN=""))["token"], "tok-7-1")
+        self.assertEqual(self.ran(self.gh(GH_TOKEN=""))["token"], f"tok-7-{self.broker.minted}")
 
-    def test_a_gh_token_the_caller_set_passes_through(self):
-        run = self.ran(self.gh(GH_TOKEN="callers"))
-        self.assertEqual((run["gh"], run["token"]), (str(self.real), "callers"))
-        self.assertEqual(self.tokens(), [])
+    def test_a_gh_token_the_caller_set_passes_through_in_the_worktree_and_moved(self):
+        runs = [self.ran(self.gh(GH_TOKEN="callers"))]
+        runs.append(self.ran(self.gh(cwd=self.move(), GH_TOKEN="callers")))
+        self.assertEqual([(run["gh"], run["token"]) for run in runs], [(str(self.real), "callers")] * 2)
+        self.assertEqual(self.asked(), [])
 
-    def test_outside_every_claims_worktree_gh_runs_unchanged(self):
-        for cwd in (self.box.root / "repos", self.box.root):
+    def test_the_checkout_and_directories_outside_git_run_gh_unchanged(self):
+        for cwd in (self.box.checkout, self.box.root / "repos", self.box.root):
             run = self.ran(self.gh(cwd=cwd))
             self.assertEqual((run["gh"], run["token"]), (str(self.real), None))
-        self.assertEqual(self.tokens(), [])
+        self.assertEqual(self.asked(), [])
+
+    def test_a_released_claims_worktree_runs_gh_unchanged_where_it_was_left_or_moved(self):
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=self.worktree), "pepfleet::7")
+        runs = [self.ran(self.gh())]
+        runs.append(self.ran(self.gh(cwd=self.move())))
+        self.assertEqual([(run["gh"], run["token"]) for run in runs], [(str(self.real), None)] * 2)
+        self.assertEqual(self.asked(), [])
+
+    def test_a_directory_git_cannot_read_stops_gh_while_a_claim_is_held(self):
+        moved = self.move()
+        self.box.checkout.rename(self.box.root / "repos" / "vinculum-renamed")  # the moved worktree's git dir with it
+        result = self.gh(cwd=moved)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith("gh: the pep-fleet shim cannot tell whether this is a claim's "
+                                                 "worktree: "), result.stderr)
+        self.assertIn("git config --get-all exited 128: fatal: not a git repository", result.stderr)
+        pepfleet.forget_claim(7)
+        self.assertEqual(self.ran(self.gh(cwd=moved))["token"], None)
 
     def test_without_a_running_mcp_server_gh_does_not_run(self):
         result = self.gh()
@@ -114,7 +164,7 @@ class ShimTest(FleetCase):
         self.write(wrapped / "gh", WRAPPER)
         self.serve()
         run = self.ran(self.gh(path=[str(SHIMS), str(wrapped), str(self.brew), os.environ["PATH"]]))
-        self.assertEqual((run["gh"], run["token"]), (str(self.real), "tok-7-1"))
+        self.assertEqual((run["gh"], run["token"]), (str(self.real), f"tok-7-{self.broker.minted}"))
 
     def test_no_gh_but_the_shim_is_one_line(self):
         result = self.gh(cwd=self.box.root, path=[str(SHIMS), os.environ["PATH"]])

@@ -2,12 +2,15 @@
 """gh for a session with the pep-fleet plugin: in a claim's worktree, the GitHub CLI with the claim's token.
 
 The SessionStart hook puts shims/ ahead of PATH for the session's Bash commands. In the worktree of a claim
-fleet_take_task made, the shim asks the running MCP server for the claim's token, as `pep-fleet-token github --issue
-<n>` does, and runs the real gh with it as GH_TOKEN. A caller that sets GH_TOKEN, and any directory outside a claim's
-worktree, gets the real gh unchanged.
+fleet_take_task made and this machine still holds, the shim asks the running MCP server for the claim's token, as
+`pep-fleet-token github --issue <n>` does, and runs the real gh with it as GH_TOKEN. The worktree is found by the path
+the claim's record names or, after `git worktree move`, by origin's push URL pepfleet::<n> (pepfleet.claim_at). A
+caller that sets GH_TOKEN, any directory outside a claim's worktree, a directory outside every git repository and the
+worktree of a released claim get the real gh unchanged.
 
-When the token cannot be had, the shim exits 1 with the reason. The real gh never runs in a worktree without the
-claim's token: it would fall back to the login the developer saved, which must not act on fleet work.
+When the token cannot be had, or git cannot read the directory's config while the machine holds a claim, the shim
+exits 1 with the reason. The real gh never runs in a worktree without the claim's token: it would fall back to the
+login the developer saved, which must not act on fleet work.
 
 The real gh is the first gh on PATH that is not this file. An exec chain that comes back to this process, as through
 a wrapper that runs the first other gh on PATH, searches on after the gh it ran last, so two wrappers do not exec
@@ -41,16 +44,15 @@ def main(argv) -> int:
     env = dict(os.environ)
     if not env.get("GH_TOKEN"):  # gh treats an empty GH_TOKEN as none and uses the saved login
         try:
-            record = pepfleet.claim_for(os.getcwd())
+            issue = pepfleet.claim_at(os.getcwd())
         except OSError as error:
             print(f"gh: the pep-fleet shim cannot tell whether this is a claim's worktree: {error}", file=sys.stderr)
             return 1
-        if record is not None:
+        if issue is not None:
             try:
-                env["GH_TOKEN"] = pepfleet.ask_token("github", record["issue"])["token"]
+                env["GH_TOKEN"] = pepfleet.ask_token("github", issue)["token"]
             except pepfleet.FleetError as error:
-                print(f"gh: no token for the claim on #{record['issue']}, so gh does not run: {error}",
-                      file=sys.stderr)
+                print(f"gh: no token for the claim on #{issue}, so gh does not run: {error}", file=sys.stderr)
                 return 1
     real = real_gh()
     if real is None:

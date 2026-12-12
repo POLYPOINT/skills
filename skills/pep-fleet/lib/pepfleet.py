@@ -176,7 +176,7 @@ def forget_claim(n: int) -> list:
 
 
 def claim_for(directory: str) -> dict | None:
-    """The claim whose worktree holds the directory."""
+    """The claim whose worktree, at the path its record names, holds the directory."""
     here = os.path.realpath(directory)
     for record in claims():
         worktree = record.get("worktree")
@@ -184,6 +184,31 @@ def claim_for(directory: str) -> dict | None:
             root = os.path.realpath(worktree)
             if here == root or here.startswith(root + os.sep):
                 return record
+    return None
+
+
+# origin's push URL in a claim's worktree, which fleet_take_task writes to the worktree's own config.
+PUSH_URL = re.compile(r"pepfleet::([0-9]+)")
+
+
+def claim_at(directory: str) -> int | None:
+    """The issue of the claim this machine holds whose worktree holds the directory: by the path the claim's record
+    names, else by origin's push URL pepfleet::<n>, which stays in the worktree's config when `git worktree move`
+    takes it elsewhere. None outside both; OSError when git cannot read the directory's config."""
+    # The path also finds a repository nested in the worktree and a worktree whose push URL was changed by hand.
+    record = claim_for(directory)
+    if record is not None:
+        return record["issue"]
+    held = {claim["issue"] for claim in claims()}
+    if not held:
+        return None
+    listed = run(["git", "config", "--get-all", "remote.origin.pushurl"], cwd=directory, timeout=20)
+    if listed.returncode not in (0, 1):  # 1: no push URL, also outside a git repository
+        raise OSError(failure(listed))
+    for url in listed.stdout.split():
+        found = PUSH_URL.fullmatch(url)
+        if found and int(found[1]) in held:
+            return int(found[1])
     return None
 
 
