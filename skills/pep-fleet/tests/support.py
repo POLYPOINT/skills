@@ -51,6 +51,8 @@ CODEX = "0.130.0"
 PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "bun": "1.4.0"}
 # claim.py's line before the broker's message on a release, with the broker's release time.
 RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
+# The task skill's `claim.py release` of claim 7, as a session runs it.
+RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -280,6 +282,12 @@ def load_script(path: Path):
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
+def run_hook(event) -> subprocess.CompletedProcess:
+    """hooks/claim-renew.py run on a hook event: a dict, or its stdin as is."""
+    data = event if isinstance(event, str) else json.dumps(event)
+    return subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True, timeout=60)
 
 
 def session_of(n: int) -> str:
