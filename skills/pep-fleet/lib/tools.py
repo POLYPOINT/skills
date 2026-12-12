@@ -123,6 +123,15 @@ def is_uuid(text) -> bool:
     return True
 
 
+def file_at(path: Path) -> tuple | None:
+    """Which file is at path, by its inode and mtime; None for none."""
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return found.st_ino, found.st_mtime_ns
+
+
 def a(noun) -> str:
     """The noun with its indefinite article: a lender, an operator."""
     return f"{'an' if str(noun)[:1].lower() in 'aeiou' else 'a'} {noun}"
@@ -548,6 +557,7 @@ class Fleet:
 
     def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, renewed: bool,
                  made: dict) -> str:
+        mine = file_at(pepfleet.key_file(issue))  # the key pair as the broker's answer found it
         session = claimed.get("session")
         if not is_uuid(session):
             raise FleetError("the broker's claim answer names no claim session, so the task skill could not take the "
@@ -612,6 +622,7 @@ class Fleet:
                           str(key)], timeout=60)
             if result.returncode:
                 raise FleetError(f"no SSH key: {failure(result)}")
+            mine = file_at(key)
         # Under the renew lock the hook's end() and forget_claim take, made if missing so that it holds: a release
         # noted since the broker's answer leaves the claim's record stopped or gone.
         with pepfleet.renew_lock(issue, create=True):
@@ -625,7 +636,10 @@ class Fleet:
                                       "claimed_at": claimed_at})
                 pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
             elif pepfleet.read_claim(issue) is None:
-                pepfleet.delete_claim(issue)  # the renew time the lock made and the key pair, as fleet_release does
+                if file_at(key) == mine:
+                    pepfleet.delete_claim(issue)  # the renew time the lock made and the key pair, as fleet_release does
+                else:  # a take of a new claim made its key pair since, and writes its record once this lock is free
+                    pepfleet.renew_file(issue).unlink(missing_ok=True)
         head = [f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
                 f"worktree: {worktree} on {branch}, from {start}",
                 "toolchain: mise install done in the worktree"]

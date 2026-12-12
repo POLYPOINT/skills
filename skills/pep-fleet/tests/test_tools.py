@@ -633,6 +633,45 @@ class ReleaseDuringTakeTest(FleetCase):
         self.assertEqual(self.window()["until"], self.ended)
         self.assert_gone()
 
+    def test_a_take_a_fleet_release_outran_keeps_the_key_pair_a_later_take_made(self):
+        self.broker.claimed_at = stamp(time.time() - 600)
+        self.hold()
+        self.broker.claimed_at = None
+        real_lock = pepfleet.renew_lock
+        later, made, go, answers = [], threading.Event(), threading.Event(), []
+
+        def renew_lock(n, create=False):
+            if threading.current_thread() in later:
+                made.set()  # the later take made its key pair and comes to the lock
+                self.assertTrue(go.wait(30))
+            return real_lock(n, create)
+
+        def take():
+            answers.append(tools.Fleet(server.TokenStore(), platform="darwin").call("fleet_take_task", {"issue": 7}))
+
+        def release():
+            if later:
+                return
+            self.fleet_release()
+            later.append(threading.Thread(target=take))
+            later[0].start()
+            self.assertTrue(made.wait(60))
+
+        with mock.patch.object(pepfleet, "renew_lock", renew_lock):
+            text, failed = self.take_racing(release)
+            go.set()
+            later[0].join(60)
+        self.assertFalse(failed, text)
+        self.assert_told_released(text)
+        [(text, failed)] = answers
+        self.assertFalse(failed, text)
+        self.assertIn("Start Claude Code", text)
+        record = pepfleet.read_claim(7)
+        self.assertEqual(record["claimed_at"], self.broker.windows[7][-1])
+        self.assertNotEqual(record["claimed_at"], self.claimed_at)
+        self.assertTrue(Path(record["key"]).exists())
+        self.assertTrue(Path(record["key"] + ".pub").exists())
+
 
 class StatusReleaseTest(FleetCase):
     def setUp(self):
