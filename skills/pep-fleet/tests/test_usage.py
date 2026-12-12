@@ -423,6 +423,24 @@ class WindowTest(UsageCase):
         self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
         self.assertEqual(self.sent()[0]["models"][OPUS]["input"], 1)
 
+    def test_a_renewal_noted_after_a_release_ends_the_window_no_later_than_the_release(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released, str(self.worktree), ending=True)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before the release
+        usage.keep(7, self.claimed_at, released + 600, ending=True)  # fleet_release after claim.py release
+        self.assertEqual(self.window()["until"], stamp(released))
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+
+    def test_a_renewal_after_a_lapse_noted_after_the_release_ends_the_window_at_the_release(self):
+        lapsed, released = self.claimed + 1800, self.claimed + 2400
+        self.hold_claim(until=lapsed)
+        usage.keep(7, self.claimed_at, released, ending=True)
+        self.assertEqual(self.window()["until"], stamp(lapsed))
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600)  # the broker renewed after the lapse, then released
+        self.assertEqual(self.window()["until"], stamp(released))
+
     def test_the_lease_end_is_the_one_claim_pys_line_names(self):
         now = 1_000_000.0
         for line, end in [

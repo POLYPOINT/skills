@@ -9,13 +9,14 @@ minutes ahead under a lock, so tool calls that end together renew once and a fai
 minutes later, not at every call.
 
 A renewal also moves the end of the claim's window in the usage state to the lease's new end (lib/usage.py), so a
-claim that lapses later is reported up to there.
+claim that lapses later is reported up to there. No renewal moves it past a release noted on the window, and a claim
+whose window a release ended is not renewed.
 
 After a Bash call whose `claim.py release` printed claim.py's line that it released #<n>, or found no claim ref of
 n to release, the hook ends the claim's window at the call's end, as the broker did, and the claim's renewals. The
 line names the issue, so the session may work anywhere. A release whose output the session does not get back, sent
 to /dev/null or run in the background, is missed: its window runs to a later fleet_release or the lease's end. The
-end waits for a renewal in flight, whose lease end would undo it.
+end waits for a renewal in flight and for a fleet_take_task writing the claim's record, so the record stays stopped.
 
 A refusal (the claim is no longer this person's, or its issue stopped the work) ends the renewals and tells the
 session once. The hook never blocks a tool call: it exits 0 whatever happens.
@@ -58,6 +59,11 @@ def renew(record: dict, now: float):
         current = pepfleet.read_claim(issue)
         if current is not None and current.get("stopped"):
             return None  # a claim.py release noted since the record was read
+        ended = usage.released(issue, usage.started_at(current or record))
+        if ended is not None:  # the broker renews no window after its release
+            if current is not None:
+                pepfleet.write_claim({**current, "stopped": f"released at {ended}"})
+            return None
         os.utime(path, (now + RETRY, now + RETRY))
         try:
             answer = pepfleet.request("PUT", f"/v1/donor/claims/{issue}", timeout=TIMEOUT)
@@ -96,7 +102,7 @@ def released(event: dict) -> set:
 def end(issue: int, now: float) -> None:
     """End the window of the claim on the issue at now, and its renewals: the window its record names, else the
     issue's latest one this machine knows."""
-    with pepfleet.renew_lock(issue):  # a renewal in flight notes its lease's end, which would undo this end
+    with pepfleet.renew_lock(issue):  # a renewal in flight or a take's record written after this would drop stopped
         record = pepfleet.read_claim(issue)
         claimed_at = usage.started_at(record)
         if claimed_at is None:

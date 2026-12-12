@@ -541,7 +541,7 @@ class Fleet:
             else:
                 claimed_at = usage.started_at(claimed)
                 if claimed_at:
-                    usage.keep(issue, claimed_at, time.time(), made.get("worktree"))
+                    usage.keep(issue, claimed_at, time.time(), made.get("worktree"), ending=True)
             pepfleet.forget_claim(issue)
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
@@ -612,17 +612,30 @@ class Fleet:
                           str(key)], timeout=60)
             if result.returncode:
                 raise FleetError(f"no SSH key: {failure(result)}")
-        claimed_at = usage.claimed(issue, claimed, str(worktree))
-        pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
-                              "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
-                              "session": session, "base_branch": base,
-                              "taken_at": pepfleet.stamp(time.time()), "holder": claimed.get("holder"),
-                              "claimed_at": claimed_at})
-        pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
+        # Under the renew lock the hook's end() and forget_claim take, made if missing so that it holds: a release
+        # noted since the broker's answer keeps its window's end, and its record stopped or gone.
+        with pepfleet.renew_lock(issue, create=True):
+            claimed_at = usage.claimed(issue, claimed, str(worktree))
+            released = usage.released(issue, claimed_at)
+            if released is None:
+                pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
+                                      "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
+                                      "session": session, "base_branch": base,
+                                      "taken_at": pepfleet.stamp(time.time()), "holder": claimed.get("holder"),
+                                      "claimed_at": claimed_at})
+                pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
+            elif pepfleet.read_claim(issue) is None:
+                pepfleet.delete_claim(issue)  # the renew time the lock made and the key pair, as fleet_release does
+        head = [f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
+                f"worktree: {worktree} on {branch}, from {start}",
+                "toolchain: mise install done in the worktree"]
+        if released is not None:
+            self.store.forget(issue)
+            return "\n".join([*head, f"released: #{issue} was released at {released}, while its worktree was being "
+                                     "made, so this machine does not renew the claim. The worktree stays; to work on "
+                                     f"the task, take it again with issue {issue}."])
         return "\n".join([
-            f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
-            f"worktree: {worktree} on {branch}, from {start}",
-            "toolchain: mise install done in the worktree",
+            *head,
             f"pushes: `git push origin {branch}` goes through the broker; `--force-with-lease` forces",
             f"SSH key: {key}",
             "",
@@ -697,13 +710,15 @@ class Fleet:
                                  "again.") from None
             outcome = f"the broker holds no claim of yours on #{issue}: {error.message}"
         ended = time.time()
+        claimed_at = usage.started_at(answer) or usage.started_at(record)
+        if claimed_at:
+            # Before forget_claim: a fleet_take_task that renewed the claim then sees the release under the renew
+            # lock and writes no record, or wrote its record before forget_claim deletes it.
+            usage.keep(issue, claimed_at, ended, record.get("worktree"), ending=True)
         gone = pepfleet.forget_claim(issue)
         self.store.forget(issue)
         lines = [outcome, "deleted the claim's record and SSH key pair" if gone else "no local record of the claim"]
-        claimed_at = usage.started_at(answer) or usage.started_at(record)
         if claimed_at:
-            # After forget_claim, which waits for a renewal in flight: the lease end it notes would undo this end.
-            usage.keep(issue, claimed_at, ended, record.get("worktree"), ending=True)
             lines.append("usage: " + usage.report(issue, claimed_at))
         else:
             lines.append("usage: not reported: the broker keeps no window for this claim, as for one taken before "

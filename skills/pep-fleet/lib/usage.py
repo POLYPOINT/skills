@@ -8,6 +8,8 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
     worktree            the claim's worktree
     until               the window's end as this machine knows it: the lease's end claim.py named, or the release
                         by fleet_release or by a `claim.py release` the hook saw, whichever came first
+    released            the earliest release this machine noted: by fleet_release, by a `claim.py release` the
+                        hook saw, or by a fleet_take_task that failed after its claim
     reported_until      the until of the span the broker took a report on
     reported_at         when it took it
     refused             the broker's refusal of a report, which sending it again would not change
@@ -17,6 +19,8 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
 A window is due once its until has passed and the broker has neither taken nor refused a report on that span. A
 report sent again on the same span is the first one unchanged: the broker may have taken it, and Claude Code may
 have deleted transcripts since. A renew after a lapse moves until, and the longer span is summed and reported again.
+The broker renews no window after its release, so a renew answer noted after a release came before it: it moves
+until no later than released, in whichever order the two are noted.
 """
 
 from __future__ import annotations
@@ -231,9 +235,9 @@ def claimed(issue: int, answer: dict, worktree: str | None = None) -> str | None
 
 def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None, ending: bool = False) -> None:
     """Note a window with its end, and its worktree when given. A window the issue began earlier ended by the time
-    this one began, since the broker begins one only after the last one's release or lapse. An ending, such as a
-    release, moves no end it knows later: the broker's window ends at the lease's end or the release, whichever
-    comes first."""
+    this one began, since the broker begins one only after the last one's release or lapse. An ending is a release
+    at until: it moves no end it knows later, as the broker's window ends at the lease's end or the release,
+    whichever comes first, and no later keep moves the end past it."""
     begun = parse_time(claimed_at)
 
     def edit(found: list) -> None:
@@ -247,14 +251,36 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None,
                 other["until"] = claimed_at
         if window is None:
             window = {"issue": issue, "claimed_at": claimed_at, "worktree": None, "until": None,
-                      "reported_until": None, "reported_at": None, "refused": None, "error": None}
+                      "reported_until": None, "reported_at": None, "refused": None, "error": None, "released": None}
             found.append(window)
-        known = parse_time(window["until"]) if ending and window["until"] else until
-        window["until"] = pepfleet.stamp(min(until, known))
+        end, release = until, _release(window)
+        if ending:
+            release = until if release is None else min(until, release)
+            window["released"] = pepfleet.stamp(release)
+            if window["until"]:
+                end = min(end, parse_time(window["until"]))
+        elif release is not None:
+            end = min(end, release)
+        window["until"] = pepfleet.stamp(end)
         if worktree:
             window["worktree"] = str(worktree)
 
     _change(edit)
+
+
+def _release(window: dict) -> float | None:
+    try:
+        return parse_time(window.get("released"))
+    except ValueError:
+        return None
+
+
+def released(issue: int, claimed_at: str | None) -> str | None:
+    """When a release this machine noted ended the window; None for a window no release ended, or none at all."""
+    for window in windows():
+        if window["issue"] == issue and window["claimed_at"] == claimed_at and _release(window) is not None:
+            return window["released"]
+    return None
 
 
 def pending() -> list:

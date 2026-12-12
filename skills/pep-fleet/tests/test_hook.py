@@ -207,6 +207,15 @@ class HookTest(FleetCase):
         self.assertIsNone(hook.renew(record, time.time()))
         self.assertEqual(self.renews(), [])
 
+    def test_a_claim_whose_window_a_release_ended_is_not_renewed(self):
+        self.hold_window()
+        released = time.time() - 60
+        usage.keep(7, self.claimed_at, released, ending=True)  # a release noted, and the record written after it
+        self.assertEqual(self.hook().stdout, "")
+        self.assertEqual(self.renews(), [])
+        self.assertEqual(pepfleet.read_claim(7)["stopped"], f"released at {stamp(released)}")
+        self.assertEqual(self.until(), stamp(released))
+
     def test_a_broker_that_fails_is_tried_again_ten_minutes_later(self):
         self.broker.refuse[("PUT", "/v1/donor/claims/7")] = (502, "claim.py failed")
         result = self.hook()
