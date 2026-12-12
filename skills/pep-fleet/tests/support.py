@@ -41,6 +41,7 @@ if str(LIB) not in sys.path:
 import pepfleet  # noqa: E402
 import server  # noqa: E402
 import tools  # noqa: E402
+import usage  # noqa: E402
 
 REPOSITORY = "acme/vinculum"
 LOGIN = "dev@example.com"
@@ -180,6 +181,7 @@ class Sandbox:
             "GIT_CONFIG_NOSYSTEM": "1",
             "PEP_FLEET_GIT_BASE": "file://" + str(self.root / "github"),
             "PEP_FLEET_CHECKOUT": str(self.checkout),
+            "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
             "LC_ALL": "C",
         }
         self.github = self.root / "github" / f"{REPOSITORY}.git"
@@ -258,6 +260,17 @@ def rfc3339(seconds: float) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
 
 
+def stamp(seconds: float) -> str:
+    """A time as the broker writes claimed_at: RFC 3339 in UTC, whole seconds."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+USAGE_FIELDS = {"claimed_at", "sessions", "first_message_at", "last_message_at", "models"}
+MODEL_FIELDS = {"input", "output", "cache_read", "cache_write_5m", "cache_write_1h"}
+# The broker's usageModel.
+MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.-]{0,56}")
+
+
 def load_script(path: Path):
     """A script imported as a module, for a test that calls its functions. The source loader is named, as a script in
     bin/ has no .py suffix to choose one by."""
@@ -265,6 +278,8 @@ def load_script(path: Path):
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
+
+
 def session_of(n: int) -> str:
     """The claim session the fake broker names for issue n, a UUID as the broker's."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"donor-dev/{REPOSITORY}#{n}"))
@@ -290,6 +305,15 @@ class FakeBroker:
         self.bases = {}
         self.omit = set()
         self.claims = set()
+        # The broker's claim windows: per issue the claimed_at of each, the live claim's last. claimed_at names the
+        # next window's start, now when None; keeps_windows False answers claimed_at null, as before the broker kept
+        # them.
+        self.windows = {}
+        self.claimed_at = None
+        self.keeps_windows = True
+        self.lease = None  # the lease's end claim.py's line names; four hours from now when None
+        self.reports = []  # (issue, body) of each usage report taken
+        self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
         self.pushes = []
         self.max_bundle = None
@@ -338,11 +362,14 @@ class FakeBroker:
                  "content_type": handler.headers.get("Content-Type")}
         with self.lock:
             self.requests.append(entry)
+        if (method, parsed.path) in self.hold:
+            self.hold[(method, parsed.path)].wait(30)
         if (method, parsed.path) == ("POST", "/v1/donor/push") and \
                 (self.drop_push or (self.max_bundle is not None and length > self.max_bundle)):
             self.cut(handler, length)
             return
         body = handler.rfile.read(length) if length else b""
+        entry["body"] = body
         status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
         self.answer(handler, status, answer)
 
@@ -383,19 +410,24 @@ class FakeBroker:
             return 200, {**self.next, **({"feature": int(query["feature"])} if "feature" in query else {})}
         if parts[:3] == ["v1", "donor", "claims"] and len(parts) == 4 and parts[3].isdigit():
             n = int(parts[3])
+            lease = self.lease or stamp(time.time() + 4 * 3600)
             fields = {"session": session_of(n), "base_branch": self.bases.get(n, "main")}
             if method == "POST":
                 result = "renewed" if n in self.claims else "created"
+                if n not in self.claims and self.keeps_windows:
+                    self.windows.setdefault(n, []).append(self.claimed_at or stamp(time.time()))
                 self.claims.add(n)
-                answer = {"issue": n, "holder": "claude/donor-dev", "message": f"claimed #{n}",
-                          "claimed_at": rfc3339(0), **fields, "result": result}
+                answer = {**self.claim_answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}"), **fields,
+                          "result": result}
                 return 201, {key: value for key, value in answer.items() if key not in self.omit}
             if n not in self.claims:
                 return 403, {"error": f"#{n} is not your claim"}
             if method == "DELETE":
                 self.claims.discard(n)
-                return 200, {"issue": n, "message": self.RELEASED.format(n=n)}
-            return 200, {"issue": n, "holder": "claude/donor-dev", **fields}
+                return 200, self.claim_answer(n, self.RELEASED.format(n=n))
+            return 200, {**self.claim_answer(n, f"#{n}: renewed, lease until {lease}"), **fields}
+        if method == "POST" and parts[:3] == ["v1", "donor", "claims"] and parts[4:] == ["usage"]:
+            return self.usage(int(parts[3]), body)
         if method == "POST" and path == "/v1/donor/token":
             kind, issue = query.get("kind"), query.get("issue")
             if kind != "github":
@@ -415,6 +447,31 @@ class FakeBroker:
                 return 404, {"message": "Not Found"}
             return 200, {"number": n, "title": self.titles[n], "html_url": f"https://example.com/issues/{n}"}
         return 404, {"error": f"no route {method} {path}"}
+
+    def claim_answer(self, n: int, message: str) -> dict:
+        claimed_at = self.windows[n][-1] if self.keeps_windows and self.windows.get(n) else None
+        return {"issue": n, "holder": "claude/donor-dev", "message": message, "claimed_at": claimed_at}
+
+    def usage(self, n: int, body: bytes):
+        """The broker's checks of a report: the shape, the model ids, and a window of the caller's on n."""
+        try:
+            report = json.loads(body)
+        except ValueError:
+            return 400, {"error": "the body is no JSON"}
+        if not isinstance(report, dict) or set(report) - USAGE_FIELDS:
+            return 400, {"error": f"unknown fields {sorted(set(report) - USAGE_FIELDS)}"}
+        if report.get("claimed_at") is None:
+            return 400, {"error": "claimed_at is required"}
+        models = report.get("models") or {}
+        if any(not MODEL.fullmatch(name) or set(counts) - MODEL_FIELDS for name, counts in models.items()):
+            return 400, {"error": "a model is a Claude model id"}
+        if (report.get("first_message_at") is None) != (report.get("sessions", 0) == 0):
+            return 400, {"error": "first_message_at and last_message_at come with a report of one session or more"}
+        if report["claimed_at"] not in self.windows.get(n, []):
+            return 403, {"error": f"{LOGIN} took no claim on #{n} at {report['claimed_at']} through the broker"}
+        with self.lock:
+            self.reports.append((n, report))
+        return 200, {"issue": n, "claimed_at": report["claimed_at"], "reported": True}
 
     def push(self, query: dict, body: bytes, content_type: str):
         issue, lease = int(query["issue"]), query.get("lease")

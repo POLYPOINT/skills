@@ -4,11 +4,14 @@ The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
 
     broker                  the broker's base URL, as found last
     config.json             the checkout fleet_setup cloned or found
-    claims/<n>.json         a claim this machine holds: issue, branch, worktree, key, checkout, taken_at, the
-                            claim's session and its base branch
+    claims/<n>.json         a claim this machine holds: issue, branch, worktree, key, checkout, taken_at,
+                            claimed_at, the claim's session and its base branch
     claims/<n>.renew        its mtime is when the hook renews the claim next
     keys/<n>, keys/<n>.pub  the claim's SSH key pair
     run/<pid>.sock          the token socket of a running MCP server
+    usage.json              each claim window's usage report state, which outlives the claim (usage.py)
+    usage.lock              held while usage.json is written
+    report.lock             held while a usage report is sent
 
 Tokens are never written down: each MCP server holds its own in memory and answers them over its socket.
 
@@ -26,6 +29,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -289,6 +293,11 @@ def parse_time(text) -> float:
     fraction = (match[2] or "").ljust(6, "0")[:6]
     zone = "+00:00" if match[3] == "Z" else match[3]
     return datetime.fromisoformat(f"{match[1]}.{fraction}{zone}").timestamp()
+
+
+def stamp(seconds: float) -> str:
+    """An RFC 3339 time in UTC in whole seconds, as the broker writes them."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
 
 # --- tailscale and the broker ----------------------------------------------------------------------------------
