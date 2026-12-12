@@ -659,6 +659,15 @@ class StatusReleaseTest(FleetCase):
         self.assertTrue(lines[3].startswith(f"#7 {self.record['branch']}: worktree {self.record['worktree']}, key "
                                             f"{self.record['key']}, taken "))
 
+    def test_a_release_whose_window_cannot_be_noted_still_drops_the_claim_key_and_record(self):
+        with mock.patch.object(usage, "keep", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.fleet.call("fleet_release", {"issue": 7})
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.renew_file(7).exists())
+        self.assertFalse(pepfleet.key_file(7).exists())
+
     def test_release_drops_the_claim_key_and_record_and_keeps_the_worktree(self):
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertFalse(failed, text)

@@ -711,12 +711,14 @@ class Fleet:
             outcome = f"the broker holds no claim of yours on #{issue}: {error.message}"
         ended = time.time()
         claimed_at = usage.started_at(answer) or usage.started_at(record)
-        if claimed_at:
-            # Before forget_claim: a fleet_take_task that renewed the claim then sees the release under the renew
-            # lock and writes no record, or wrote its record before forget_claim deletes it.
-            usage.keep(issue, claimed_at, ended, record.get("worktree"), ending=True)
-        gone = pepfleet.forget_claim(issue)
-        self.store.forget(issue)
+        try:
+            if claimed_at:
+                # Before forget_claim: a fleet_take_task that renewed the claim then sees the release under the renew
+                # lock and writes no record, or wrote its record before forget_claim deletes it.
+                usage.keep(issue, claimed_at, ended, record.get("worktree"), ending=True)
+        finally:  # the broker released the claim, so a keep that failed leaves no record to renew
+            gone = pepfleet.forget_claim(issue)
+            self.store.forget(issue)
         lines = [outcome, "deleted the claim's record and SSH key pair" if gone else "no local record of the claim"]
         if claimed_at:
             lines.append("usage: " + usage.report(issue, claimed_at))
