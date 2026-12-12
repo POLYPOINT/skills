@@ -6,10 +6,10 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
 
     issue, claimed_at   the window, as the broker's claim answer named it
     worktree            the claim's worktree
-    until               the window's end as this machine knows it: the lease's end claim.py named, or the release
-                        by fleet_release or by a `claim.py release` the hook saw, whichever came first
-    released            the earliest release this machine noted: by fleet_release, by a `claim.py release` the
-                        hook saw, or by a fleet_take_task that failed after its claim
+    until               the window's end as this machine knows it: the lease's end claim.py named, or the earliest
+                        release in released, whichever came first
+    released            the times of the releases this machine noted, earliest first: by fleet_release, by a
+                        `claim.py release` the hook saw, or by a fleet_take_task that failed after its claim
     reported_until      the until of the span the broker took a report on
     reported_at         when it took it
     refused             the broker's refusal of a report, which sending it again would not change
@@ -22,9 +22,10 @@ have deleted transcripts since. A renew after a lapse moves until, and the longe
 A report sent before the window had a worktree summed no session, as at a fleet_release that came before
 fleet_take_task noted its window, so the keep that gives the window its worktree makes it due again.
 The broker renews no window after its release, so a renew answer noted after a release came before it: it moves
-until no later than released, in whichever order the two are noted. A claim answer naming the window to a request
-sent after the release was noted shows that release ended another window, as when the hook of a `claim.py release`
-runs after a later claim's take: fleet_take_task's keep then drops released and moves until as usual.
+until no later than the earliest release, in whichever order the two are noted. A claim answer naming the window to
+a request sent after a release was noted shows that release ended another window, as when the hook of a `claim.py
+release` runs after a later claim's take: fleet_take_task's keep then drops each release noted before its request
+and keeps those noted after it, and until moves to the lease's end or to the earliest release kept.
 """
 
 from __future__ import annotations
@@ -240,10 +241,11 @@ def claimed(issue: int, answer: dict, worktree: str | None = None, asked: float 
 def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None, ending: bool = False,
          asked: float | None = None) -> None:
     """Note a window with its end, and its worktree when given. A window the issue began earlier ended by the time
-    this one began, since the broker begins one only after the last one's release or lapse. An ending is a release
-    at until: it moves no end it knows later, as the broker's window ends at the lease's end or the release,
-    whichever comes first, and no later keep moves the end past it, except one whose claim request went out at
-    asked, after the release was noted: the broker renewed the window, so that release ended another one."""
+    this one began, since the broker begins one only after the last one's release or lapse. An ending adds a release
+    at until to the window's: it moves no end it knows later, as the broker's window ends at the lease's end or the
+    release, whichever comes first, and no later keep moves the end past the earliest release. A keep whose claim
+    request went out at asked drops the releases noted before then, as the broker renewed the window, so they ended
+    another one; the earliest release noted after asked still ends it."""
     begun = parse_time(claimed_at)
 
     def edit(found: list) -> None:
@@ -257,18 +259,19 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None,
                 other["until"] = claimed_at
         if window is None:
             window = {"issue": issue, "claimed_at": claimed_at, "worktree": None, "until": None,
-                      "reported_until": None, "reported_at": None, "refused": None, "error": None, "released": None}
+                      "reported_until": None, "reported_at": None, "refused": None, "error": None, "released": []}
             found.append(window)
-        end, release = until, _release(window)
+        end, releases = until, _releases(window)
         if ending:
-            release = until if release is None else min(until, release)
-            window["released"] = pepfleet.stamp(release)
+            releases.append(until)
             if window["until"]:
                 end = min(end, parse_time(window["until"]))
-        elif release is not None and asked is not None and release + 1 <= asked:
-            window["released"] = None  # released is in whole seconds: a release noted in second s came before s + 1
-        elif release is not None:
-            end = min(end, release)
+        else:
+            if asked is not None:  # released is in whole seconds: a release noted in second s came before s + 1
+                releases = [release for release in releases if release + 1 > asked]
+            if releases:
+                end = min(end, min(releases))
+        window["released"] = sorted({pepfleet.stamp(release) for release in releases})
         window["until"] = pepfleet.stamp(end)
         if worktree and not window.get("worktree"):  # a report on the window so far summed no session
             window.update(reported_until=None, reported_at=None, sent=None, error=None)
@@ -278,19 +281,22 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None,
     _change(edit)
 
 
-def _release(window: dict) -> float | None:
-    try:
-        return parse_time(window.get("released"))
-    except ValueError:
-        return None
+def _releases(window: dict) -> list:
+    """The times of the releases noted on the window; none for a value this version cannot read."""
+    listed = window.get("released")
+    releases = []
+    for value in listed if isinstance(listed, list) else ():
+        with contextlib.suppress(ValueError):
+            releases.append(parse_time(value))
+    return releases
 
 
 def released(issue: int, claimed_at: str | None) -> str | None:
-    """When a release this machine noted ended the window; None for a window no release ended, or none at all."""
-    for window in windows():
-        if window["issue"] == issue and window["claimed_at"] == claimed_at and _release(window) is not None:
-            return window["released"]
-    return None
+    """When the earliest release this machine noted on the window ended it; None for a window no release ended, or
+    none at all."""
+    releases = [release for window in windows() if window["issue"] == issue and window["claimed_at"] == claimed_at
+                for release in _releases(window)]
+    return pepfleet.stamp(min(releases)) if releases else None
 
 
 def pending() -> list:

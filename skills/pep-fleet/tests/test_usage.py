@@ -484,6 +484,28 @@ class WindowTest(UsageCase):
         usage.claimed(7, answer, str(self.worktree), asked=released + 1)
         self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)), (lease, None))
 
+    def test_a_claim_asked_for_between_two_releases_drops_the_one_before_and_ends_the_window_at_the_one_after(self):
+        self.hold_claim()
+        before, after = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, before, str(self.worktree), ending=True)  # a late hook's, of another claim
+        usage.keep(7, self.claimed_at, after, str(self.worktree), ending=True)  # while the take made its worktree
+        answer = {"claimed_at": self.claimed_at,
+                  "message": f"#7: claimed by claude/donor-dev, lease until {stamp(time.time() + 4 * 3600)}"}
+        usage.claimed(7, answer, str(self.worktree), asked=before + 1)
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(after), [stamp(after)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(after))
+
+    def test_two_releases_end_the_window_at_the_first_against_a_renewal_noted_after_both(self):
+        self.hold_claim()
+        first, second = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, first, str(self.worktree), ending=True)  # claim.py release, by the hook
+        usage.keep(7, self.claimed_at, second, str(self.worktree), ending=True)  # fleet_release, answered 409
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before both
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(first), [stamp(first), stamp(second)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(first))
+
     def test_the_lease_end_is_the_one_claim_pys_line_names(self):
         now = 1_000_000.0
         for line, end in [
