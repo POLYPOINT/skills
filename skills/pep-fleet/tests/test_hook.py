@@ -135,6 +135,38 @@ class HookTest(FleetCase):
         self.assertEqual(self.renews(), [])
         self.assertEqual(self.until(), until)
 
+    def test_a_claim_py_release_ends_the_claims_window_at_the_brokers_release_time(self):
+        self.hold_window()
+        self.broker.claims.discard(7)
+        released_at = stamp(time.time() - 600)
+        self.ran(RELEASE, {"stdout": f"#7: the lend broker released the claim at {released_at}\n"
+                                     f"{FakeBroker.RELEASED.format(n=7)}\n", "stderr": "", "interrupted": False})
+        self.assertEqual(self.until(), released_at)
+        self.assertEqual(pepfleet.read_claim(7)["stopped"], f"claim.py release released it at {released_at}")
+        self.assertEqual(self.renews(), [])
+
+    def test_released_ends_each_claim_at_its_brokers_release_time_no_later_than_now_else_at_now(self):
+        hook = load_script(HOOK)
+        now = pepfleet.parse_time("2026-12-12T16:00:00Z")
+        at = "#{n}: the lend broker released the claim at {time}".format
+        released, no_ref = FakeBroker.RELEASED.format, FakeBroker.NO_REF.format
+        for lines, ends in [
+                ([at(n=7, time="2026-12-12T15:59:00Z"), released(n=7)], {7: now - 60}),
+                ([at(n=7, time="2026-12-12T15:59:00.500000000Z"), no_ref(n=7)], {7: now - 59.5}),
+                ([released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T15:59Z"), released(n=7)], {7: now}),
+                ([at(n=7, time="yesterday"), released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T16:00:30Z"), released(n=7)], {7: now}),
+                ([at(n=8, time="2026-12-12T15:59:00Z"), released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T15:59:00Z")], {}),
+                ([at(n=7, time="2026-12-12T15:58:00Z"), released(n=7), at(n=8, time="2026-12-12T15:59:00Z"),
+                  released(n=8)], {7: now - 120, 8: now - 60}),
+                ([at(n=7, time="2026-12-12T15:58:00Z"), released(n=7), at(n=7, time="2026-12-12T15:59:00Z"),
+                  no_ref(n=7)], {7: now - 120})]:
+            with self.subTest(lines=lines):
+                event = {"tool_input": {"command": RELEASE}, "tool_response": {"stdout": "\n".join(lines) + "\n"}}
+                self.assertEqual(hook.released(event, now), ends)
+
     def test_a_release_is_read_off_the_line_wherever_the_session_works_and_from_a_plain_string(self):
         self.hold_window()
         command = f"cd {self.worktree} && {RELEASE} 2>&1 | tail -1"
