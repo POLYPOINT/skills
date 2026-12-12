@@ -34,8 +34,16 @@ PUSH_SECONDS = 600
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 OID = re.compile(r"[0-9a-f]{64}")
-POINTER_VERSION = "version https://git-lfs.github.com/spec/v1"
 POINTER_LIMIT = 1024  # git-lfs reads no blob of this size or larger as a pointer
+POINTER_KEYS = ("version", "oid", "size")
+# The version values git-lfs reads as a v1 pointer's.
+POINTER_VERSIONS = ("https://git-lfs.github.com/spec/v1", "https://hawser.github.com/spec/v1",
+                    "http://git-media.io/v/2")
+EXTENSION = re.compile(r"ext-[0-9]-\w", re.ASCII)
+SIZE = re.compile(r"[+-]?[0-9]+")  # what Go's strconv.ParseInt takes in base 10
+# Go's unicode.IsSpace, which git-lfs trims around a pointer; str.strip() would trim U+001C to U+001F as well.
+GO_SPACE = "".join(map(chr, [*range(9, 14), 32, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F,
+                             0x205F, 0x3000]))
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -166,14 +174,29 @@ def git_batch(args: list, data: bytes) -> bytes:
 
 
 def pointer_oid(blob: bytes):
-    """The oid of a git-lfs pointer file, None for any other blob."""
-    lines = blob.decode("utf-8", "replace").split("\n")
-    if lines[0] != POINTER_VERSION:
-        return None
-    fields = dict(line.split(" ", 1) for line in lines[1:] if " " in line)
-    oid, size = fields.get("oid", ""), fields.get("size", "")
-    digest = oid[len("sha256:"):]
-    return digest if oid.startswith("sha256:") and OID.fullmatch(digest) and size.isdigit() else None
+    """The oid of a blob git-lfs 3.8 reads as a pointer, None for any other blob: lines of a key, a space and a
+    value, blank lines and each line's last CR ignored, the keys version, oid and size in this order with only
+    ext-<n>-<name> lines among them, and no line after size. Of the oids git-lfs reads it takes only
+    sha256:<64 lower-case hex digits>, the form git-lfs writes. The broker reads pointers the same way and refuses a
+    push whose new pointer names an object GitHub lacks and the push does not carry."""
+    values = {}
+    for line in blob.decode("utf-8", "replace").strip(GO_SPACE).split("\n"):
+        line = line.removesuffix("\r")
+        if not line:
+            continue
+        key, space, value = line.partition(" ")
+        if not space or len(values) == len(POINTER_KEYS):
+            return None
+        if key == POINTER_KEYS[len(values)]:
+            values[key] = value
+        elif not EXTENSION.match(key):
+            return None
+    oid, size = values.get("oid", ""), values.get("size", "")
+    digest = oid.removeprefix("sha256:")
+    if values.get("version") in POINTER_VERSIONS and oid.startswith("sha256:") and OID.fullmatch(digest) \
+            and SIZE.fullmatch(size) and 0 <= int(size) < 1 << 63:
+        return digest
+    return None
 
 
 def lfs_objects(sha: str, exclude: list) -> list:

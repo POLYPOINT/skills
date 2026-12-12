@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from tests.support import HOOK, FleetCase, load_hook, pepfleet
+from tests.support import HOOK, FleetCase, load_script, pepfleet
 
 
 class HookTest(FleetCase):
@@ -67,7 +67,7 @@ class HookTest(FleetCase):
         self.assertEqual(len(self.renews()), 1)
 
     def test_a_release_while_the_renewal_is_in_flight_stays_released(self):
-        hook = load_hook(HOOK)
+        hook = load_script(HOOK)
         record = pepfleet.read_claim(7)
         self.broker.claims.discard(7)
         pepfleet.forget_claim(7)  # the release, after the hook read the record and before the broker refused

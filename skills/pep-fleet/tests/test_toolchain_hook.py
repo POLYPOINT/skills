@@ -10,7 +10,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_hook, pepfleet
+from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_script, pepfleet
 
 SHELLS = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
 
@@ -34,7 +34,7 @@ class ToolchainHookTest(FleetCase):
         patcher = mock.patch.dict(os.environ, {"CLAUDE_ENV_FILE": str(self.env_file)})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.hook = load_hook(TOOLCHAIN_HOOK)
+        self.hook = load_script(TOOLCHAIN_HOOK)
 
     def start(self, cwd):
         self.hook.main(io.StringIO(json.dumps({"hook_event_name": "SessionStart", "session_id": "s",

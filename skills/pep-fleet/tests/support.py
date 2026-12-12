@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "lib"
 BIN = ROOT / "bin"
 HOOK = ROOT / "hooks" / "claim-renew.py"
+REMOTE_HELPER = BIN / "git-remote-pepfleet"
 TOOLCHAIN_HOOK = ROOT / "hooks" / "toolchain-env.py"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
@@ -253,11 +255,12 @@ def rfc3339(seconds: float) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".123456789Z"
 
 
-def load_hook(path: Path):
-    """A hook script imported as a module, for a test that calls its functions."""
-    spec = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def load_script(path: Path):
+    """A script imported as a module, for a test that calls its functions. The source loader is named, as a script in
+    bin/ has no .py suffix to choose one by."""
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
     return module
 
 

@@ -3,14 +3,52 @@
 import hashlib
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
-from tests.support import BIN, REPOSITORY, FleetCase, ServerProcess, pepfleet, tools
+from tests.support import BIN, REMOTE_HELPER, REPOSITORY, FleetCase, ServerProcess, load_script, pepfleet, tools
 
 GIT_LFS = pepfleet.which("git-lfs", tools.brew_bins())
 # A screenshot's size, with the bytes a multipart body must carry as they are.
 SHOT = bytes(range(256)) * 1200 + b"\r\n--pep-fleet-\r\n\r\n"
+OID = "ab" * 32
+# Whether git-lfs reads each blob as a pointer to OID of size 12. The broker's parsePointer test holds the same
+# table: a case changes in both or in neither.
+POINTERS = {
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 12\n": True,
+    f"version https://hawser.github.com/spec/v1\noid sha256:{OID}\nsize 12\n": True,
+    f"version http://git-media.io/v/2\noid sha256:{OID}\nsize 12\n": True,
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 12": True,
+    f"version https://git-lfs.github.com/spec/v1\r\noid sha256:{OID}\r\nsize 12\r\n": True,
+    f"version https://git-lfs.github.com/spec/v1\next-0-foo sha256:{OID}\noid sha256:{OID}\nsize 12\n": True,
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 012\n": True,
+    f"version https://git-lfs.github.com/spec/v1\noid {OID}\nsize 12\n": False,
+    f"version https://git-lfs.github.com/spec/v1\nsize 12\noid sha256:{OID}\n": False,
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 12\nfoo bar\n": False,
+    f"version https://git-lfs.github.com/spec/v2\noid sha256:{OID}\nsize 12\n": False,
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize -1\n": False,
+    f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\n": False,
+}
+
+
+class PointerTest(unittest.TestCase):
+    def test_a_blob_is_a_pointer_as_git_lfs_reads_one(self):
+        helper = load_script(REMOTE_HELPER)
+        for blob, pointer in POINTERS.items():
+            with self.subTest(blob=blob):
+                self.assertEqual(helper.pointer_oid(blob.encode()), OID if pointer else None)
+
+    @unittest.skipIf(GIT_LFS is None, "git-lfs is not installed")
+    def test_git_lfs_reads_the_table_alike(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "blob"
+            for blob, pointer in POINTERS.items():
+                path.write_bytes(blob.encode())
+                with self.subTest(blob=blob):
+                    checked = subprocess.run([GIT_LFS, "pointer", "--check", "--file", str(path)], cwd=work,
+                                             env=pepfleet.tool_env(), capture_output=True, timeout=30)
+                    self.assertEqual(checked.returncode, 0 if pointer else 1, checked.stderr)
 
 
 class RemoteHelperTest(FleetCase):
@@ -185,6 +223,16 @@ class RemoteHelperTest(FleetCase):
         self.assertEqual(self.github(self.ref), sha)
         self.assertIn(f"the broker pushed {self.branch} at {sha[:9]} (pushed), 1 LFS object uploaded",
                       result.stderr)
+
+    def test_a_pointer_with_crlf_line_ends_or_an_older_version_line_sends_its_object(self):
+        crlf, crlf_text = self.pointer(SHOT)
+        hawser, hawser_text = self.pointer(SHOT[::-1])
+        self.commit_files({"crlf.png": crlf_text.replace("\n", "\r\n"),
+                           "hawser.png": hawser_text.replace("git-lfs.github.com", "hawser.github.com")},
+                          "two screenshots")
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.broker.pushes[0]["lfs"], {crlf: SHOT, hawser: SHOT[::-1]})
 
     def test_an_lfs_object_missing_locally_is_left_out(self):
         kept, kept_text = self.pointer(SHOT)
