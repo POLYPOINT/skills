@@ -14,6 +14,7 @@ from unittest import mock
 
 from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, server,
                            session_of, stamp, tools, usage)
+from tests.test_usage import OPUS, Session, tokens
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -573,11 +574,32 @@ class ReleaseDuringTakeTest(FleetCase):
         text, failed = self.take_racing(self.fleet_release)
         self.assertFalse(failed, text)
         window = self.window()
-        self.assertEqual((window["until"], window["reported_until"]), (self.ended, self.ended))
+        self.assertEqual((window["until"], window["worktree"]), (self.ended, str(self.worktree)))
         self.assert_gone()
         self.assertEqual(self.broker.reports[0][1]["claimed_at"], self.broker.windows[7][-1])
-        self.assertEqual(usage.pending(), [])
+        self.assertEqual(usage.pending(), [window])  # the release's report knew no worktree
         self.assert_told_released(text)
+
+    def test_a_fleet_release_before_the_take_notes_its_reused_worktree_leaves_the_sessions_there_to_report(self):
+        branch, _, worktree = tools.plan_worktree(self.box.checkout, 7, self.broker.titles[7], "main")
+        self.assertEqual(worktree, self.worktree)
+        self.box.git("worktree", "add", "-q", str(worktree), "-b", branch, "origin/main", cwd=self.box.checkout)
+        claimed = int(time.time()) - 600
+        self.broker.claimed_at = stamp(claimed)
+        projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects"
+        Session(projects, claimed, worktree).reply(60, usage=tokens(1, 2, 3, 4, 5)).save()  # at work in the claim
+        text, failed = self.take_racing(self.fleet_release)
+        self.assertFalse(failed, text)
+        self.assertIn("from the worktree an earlier take left", text)
+        self.assert_told_released(text)
+        self.assertEqual([(n, body["sessions"]) for n, body in self.broker.reports], [(7, 0)])
+        [due] = usage.pending()
+        self.assertEqual((due["claimed_at"], due["until"], due["worktree"]), (stamp(claimed), self.ended,
+                                                                               str(worktree)))
+        self.assertEqual(usage.report_ended(), [f"#7 from {stamp(claimed)}: reported 1 session from "
+                                                f"{stamp(claimed + 60)} to {stamp(claimed + 60)} on {OPUS}"])
+        self.assertEqual([(n, body["sessions"]) for n, body in self.broker.reports], [(7, 0), (7, 1)])
+        self.assertEqual(usage.pending(), [])
 
     def test_a_take_asked_after_a_late_claim_py_release_hook_ended_its_new_claim_renews_that_claim_again(self):
         self.broker.claimed_at = stamp(time.time() - 600)

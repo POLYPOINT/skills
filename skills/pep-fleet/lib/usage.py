@@ -19,6 +19,8 @@ directory keeps each window this machine knows, keyed by issue and claimed_at, a
 A window is due once its until has passed and the broker has neither taken nor refused a report on that span. A
 report sent again on the same span is the first one unchanged: the broker may have taken it, and Claude Code may
 have deleted transcripts since. A renew after a lapse moves until, and the longer span is summed and reported again.
+A report sent before the window had a worktree summed no session, as at a fleet_release that came before
+fleet_take_task noted its window, so the keep that gives the window its worktree makes it due again.
 The broker renews no window after its release, so a renew answer noted after a release came before it: it moves
 until no later than released, in whichever order the two are noted. A claim answer naming the window to a request
 sent after the release was noted shows that release ended another window, as when the hook of a `claim.py release`
@@ -268,6 +270,8 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None,
         elif release is not None:
             end = min(end, release)
         window["until"] = pepfleet.stamp(end)
+        if worktree and not window.get("worktree"):  # a report on the window so far summed no session
+            window.update(reported_until=None, reported_at=None, sent=None, error=None)
         if worktree:
             window["worktree"] = str(worktree)
 
@@ -325,15 +329,15 @@ def report(issue: int, claimed_at: str) -> str:
                              content_type="application/json", timeout=REPORT_SECONDS)
         except BrokerError as error:
             if error.status in (400, 403):
-                _settle(issue, claimed_at, until, refused=str(error))
+                _settle(issue, claimed_at, until, body, refused=str(error))
                 return f"not reported: the broker refused the report, and it is not sent again: {error}"
             failure = str(error)
         except FleetError as error:
             failure = str(error)
         else:
-            _settle(issue, claimed_at, until, reported=True)
+            _settle(issue, claimed_at, until, body, reported=True)
             return _told(body)
-        _settle(issue, claimed_at, until, error=failure)
+        _settle(issue, claimed_at, until, body, error=failure)
         return f"not reported yet: {failure}. The next start of a pep-fleet MCP server sends it again."
 
 
@@ -348,19 +352,21 @@ def _keep_sent(issue: int, claimed_at: str, until: str, body: dict) -> None:
     _change(edit)
 
 
-def _settle(issue: int, claimed_at: str, until: str, reported: bool = False, refused: str | None = None,
+def _settle(issue: int, claimed_at: str, until: str, body: dict, reported: bool = False, refused: str | None = None,
             error: str | None = None) -> None:
-    """Record how a report on the span up to until went. A window whose until moved meanwhile is due again."""
+    """Record how the report body on the span up to until went. A window whose until moved meanwhile, or that a keep
+    gave its worktree and so dropped the report it kept as sent, is due again."""
 
     def edit(found: list) -> None:
         for window in found:
             if window["issue"] != issue or window["claimed_at"] != claimed_at:
                 continue
+            current = window["until"] == until and window.get("sent") == {"until": until, "body": body}
             if refused:
                 window["refused"] = refused
-            elif window["until"] == until and reported:
+            elif current and reported:
                 window.update(reported_until=until, reported_at=pepfleet.stamp(time.time()), error=None)
-            elif window["until"] == until:
+            elif current:
                 window["error"] = error
 
     _change(edit)

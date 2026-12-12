@@ -314,6 +314,35 @@ class ReleaseTest(UsageCase):
         window = self.window()
         self.assertEqual(window["reported_until"], window["until"])
 
+    def test_a_report_in_flight_when_the_window_gets_its_worktree_leaves_the_window_due(self):
+        self.broker.claims.add(7)
+        self.broker.windows[7] = [self.claimed_at]
+        ended = time.time()
+        usage.keep(7, self.claimed_at, ended, ending=True)  # a fleet_release that found no record
+        self.session(self.worktree).reply(60, usage=tokens(1)).save()
+        held = threading.Event()
+        self.broker.hold[("POST", USAGE)] = held
+        told = []
+        reporting = threading.Thread(target=lambda: told.append(usage.report(7, self.claimed_at)))
+        reporting.start()
+        deadline = time.time() + 15
+        while not self.broker.seen("POST", USAGE):
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # fleet_take_task's, meanwhile
+        held.set()
+        reporting.join(30)
+        self.assertEqual(told, ["reported no session: none that began in the worktree wrote a message during the "
+                                "claim"])
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        [line] = usage.report_ended()
+        self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
+        self.assertEqual([body["sessions"] for body in self.sent()], [0, 1])
+        usage.keep(7, self.claimed_at, ended + 60, str(self.worktree), ending=True)  # a keep with the same worktree
+        usage.keep(7, self.claimed_at, ended + 60, ending=True)  # and one with none
+        self.assertEqual(self.window()["reported_until"], stamp(ended))
+        self.assertEqual(usage.pending(), [])
+
     def test_no_broker_keeps_the_report_for_the_next_start(self):
         self.hold_claim(until=self.claimed + 1800)
         self.broker.close()
