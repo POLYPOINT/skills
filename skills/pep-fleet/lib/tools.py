@@ -413,7 +413,13 @@ class Fleet:
         pinned, problems = [], []
         for tool, rows in listed.items():
             for row in rows if isinstance(rows, list) else []:
-                path = (row.get("source") or {}).get("path") if isinstance(row, dict) else None
+                source = (row.get("source") or {}) if isinstance(row, dict) else {}
+                if source.get("type") == "environment":
+                    # MISE_<TOOL>_VERSION replaces the request of a config file, the checkout's pin among them.
+                    problems.append(f"{tool} {row.get('version')} set by {source.get('key')}, which overrides the "
+                                    "checkout's pin: unset it")
+                    continue
+                path = source.get("path")
                 if not isinstance(path, str) or os.path.dirname(os.path.realpath(path)) != root:
                     continue
                 pin = f"{tool} {row.get('version')}"

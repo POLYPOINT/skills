@@ -122,6 +122,13 @@ elif name == "mise":
                                  "source": {"type": "mise.toml",
                                             "path": os.path.join(os.environ["HOME"], ".config", "mise", "config.toml")},
                                  "installed": True, "active": True}]
+        for tool in list(rows):
+            key = "MISE_" + tool.upper() + "_VERSION"
+            if key in os.environ:  # as in mise, the variable replaces the config file's request
+                version = os.environ[key]
+                rows[tool] = [{"version": version, "requested_version": version, "install_path": home(tool, version),
+                               "source": {"type": "environment", "key": key, "value": version},
+                               "installed": has(tool, version), "active": has(tool, version)}]
         print(json.dumps(rows))
     elif args == ["bin-paths"]:
         print("\n".join(os.path.join(home(tool, version), "bin") for tool, version in pins if has(tool, version)))

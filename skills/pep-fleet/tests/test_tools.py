@@ -97,6 +97,14 @@ class HealthTest(FleetCase):
         self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: java temurin-25.0.4.1+1.0.LTS not installed: run "
                                                    "fleet_setup; node 26.8.1 not installed: run fleet_setup")
 
+    def test_a_tool_a_variable_sets_over_the_checkouts_pin_fails(self):
+        self.box.mise_installed("node", "26.8.0")
+        with mock.patch.dict(os.environ, {"MISE_NODE_VERSION": "26.8.0"}):
+            checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: node 26.8.0 set by MISE_NODE_VERSION, which "
+                                                   "overrides the checkout's pin: unset it")
+
     def test_a_pinned_tool_mise_does_not_activate_fails(self):
         (self.box.root / "mise-inactive").write_text("mvnd\n")
         checks, _, _ = self.health()
