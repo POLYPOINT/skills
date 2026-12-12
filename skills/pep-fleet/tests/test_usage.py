@@ -314,6 +314,35 @@ class ReleaseTest(UsageCase):
         window = self.window()
         self.assertEqual(window["reported_until"], window["until"])
 
+    def test_a_report_in_flight_when_the_window_gets_its_worktree_leaves_the_window_due(self):
+        self.broker.claims.add(7)
+        self.broker.windows[7] = [self.claimed_at]
+        ended = time.time()
+        usage.keep(7, self.claimed_at, ended, ending=True)  # a fleet_release that found no record
+        self.session(self.worktree).reply(60, usage=tokens(1)).save()
+        held = threading.Event()
+        self.broker.hold[("POST", USAGE)] = held
+        told = []
+        reporting = threading.Thread(target=lambda: told.append(usage.report(7, self.claimed_at)))
+        reporting.start()
+        deadline = time.time() + 15
+        while not self.broker.seen("POST", USAGE):
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # fleet_take_task's, meanwhile
+        held.set()
+        reporting.join(30)
+        self.assertEqual(told, ["reported no session: none that began in the worktree wrote a message during the "
+                                "claim"])
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        [line] = usage.report_ended()
+        self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
+        self.assertEqual([body["sessions"] for body in self.sent()], [0, 1])
+        usage.keep(7, self.claimed_at, ended + 60, str(self.worktree), ending=True)  # a keep with the same worktree
+        usage.keep(7, self.claimed_at, ended + 60, ending=True)  # and one with none
+        self.assertEqual(self.window()["reported_until"], stamp(ended))
+        self.assertEqual(usage.pending(), [])
+
     def test_no_broker_keeps_the_report_for_the_next_start(self):
         self.hold_claim(until=self.claimed + 1800)
         self.broker.close()
@@ -422,6 +451,60 @@ class WindowTest(UsageCase):
         [line] = usage.report_ended()
         self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
         self.assertEqual(self.sent()[0]["models"][OPUS]["input"], 1)
+
+    def test_a_renewal_noted_after_a_release_ends_the_window_no_later_than_the_release(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released, str(self.worktree), ending=True)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before the release
+        usage.keep(7, self.claimed_at, released + 600, ending=True)  # fleet_release after claim.py release
+        self.assertEqual(self.window()["until"], stamp(released))
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+
+    def test_a_renewal_after_a_lapse_noted_after_the_release_ends_the_window_at_the_release(self):
+        lapsed, released = self.claimed + 1800, self.claimed + 2400
+        self.hold_claim(until=lapsed)
+        usage.keep(7, self.claimed_at, released, ending=True)
+        self.assertEqual(self.window()["until"], stamp(lapsed))
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600)  # the broker renewed after the lapse, then released
+        self.assertEqual(self.window()["until"], stamp(released))
+
+    def test_a_claim_asked_for_a_second_after_the_release_was_noted_drops_it_and_one_asked_sooner_keeps_it(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released + 0.9, str(self.worktree), ending=True)  # noted as second released
+        lease = stamp(time.time() + 4 * 3600)
+        answer = {"claimed_at": self.claimed_at, "message": f"#7: claimed by claude/donor-dev, lease until {lease}"}
+        usage.claimed(7, answer, str(self.worktree), asked=released + 0.999)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)),
+                         (stamp(released), stamp(released)))
+        usage.claimed(7, answer, str(self.worktree))  # the hook's renewal proves nothing
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+        usage.claimed(7, answer, str(self.worktree), asked=released + 1)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)), (lease, None))
+
+    def test_a_claim_asked_for_between_two_releases_drops_the_one_before_and_ends_the_window_at_the_one_after(self):
+        self.hold_claim()
+        before, after = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, before, str(self.worktree), ending=True)  # a late hook's, of another claim
+        usage.keep(7, self.claimed_at, after, str(self.worktree), ending=True)  # while the take made its worktree
+        answer = {"claimed_at": self.claimed_at,
+                  "message": f"#7: claimed by claude/donor-dev, lease until {stamp(time.time() + 4 * 3600)}"}
+        usage.claimed(7, answer, str(self.worktree), asked=before + 1)
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(after), [stamp(after)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(after))
+
+    def test_two_releases_end_the_window_at_the_first_against_a_renewal_noted_after_both(self):
+        self.hold_claim()
+        first, second = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, first, str(self.worktree), ending=True)  # claim.py release, by the hook
+        usage.keep(7, self.claimed_at, second, str(self.worktree), ending=True)  # fleet_release, answered 409
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before both
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(first), [stamp(first), stamp(second)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(first))
 
     def test_the_lease_end_is_the_one_claim_pys_line_names(self):
         now = 1_000_000.0

@@ -4,16 +4,12 @@
 import fcntl
 import json
 import os
-import subprocess
-import sys
 import threading
 import time
 import unittest
 from unittest import mock
 
-from tests.support import HOOK, FakeBroker, FleetCase, load_script, pepfleet, stamp, usage
-
-RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+from tests.support import HOOK, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, stamp, usage
 
 
 class HookTest(FleetCase):
@@ -31,9 +27,7 @@ class HookTest(FleetCase):
     def hook(self, cwd=None, event=None):
         event = event if event is not None else {"hook_event_name": "PostToolUse", "session_id": "s",
                                                  "cwd": str(cwd or self.worktree / "apis"), "tool_name": "Bash"}
-        data = event if isinstance(event, str) else json.dumps(event)
-        result = subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True,
-                                timeout=60)
+        result = run_hook(event)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
@@ -206,6 +200,15 @@ class HookTest(FleetCase):
         hook.end(7, time.time())
         self.assertIsNone(hook.renew(record, time.time()))
         self.assertEqual(self.renews(), [])
+
+    def test_a_claim_whose_window_a_release_ended_is_not_renewed(self):
+        self.hold_window()
+        released = time.time() - 60
+        usage.keep(7, self.claimed_at, released, ending=True)  # a release noted, and the record written after it
+        self.assertEqual(self.hook().stdout, "")
+        self.assertEqual(self.renews(), [])
+        self.assertEqual(pepfleet.read_claim(7)["stopped"], f"released at {stamp(released)}")
+        self.assertEqual(self.until(), stamp(released))
 
     def test_a_broker_that_fails_is_tried_again_ten_minutes_later(self):
         self.broker.refuse[("PUT", "/v1/donor/claims/7")] = (502, "claim.py failed")

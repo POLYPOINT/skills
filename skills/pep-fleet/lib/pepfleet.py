@@ -157,11 +157,12 @@ def renew_due(n: int, at: float) -> None:
 
 
 @contextlib.contextmanager
-def renew_lock(n: int):
+def renew_lock(n: int, create: bool = False):
     """Hold the lock the hook holds on claim n's renew time while it renews, once a renewal in flight is done. A
-    claim without a renew time has no renewal to wait for."""
+    claim without a renew time has no renewal to wait for, and no lock is held unless create makes the renew time,
+    due at once. The lock belongs to the open file, so a second renew_lock in a process that holds one waits forever."""
     try:
-        lock = os.open(renew_file(n), os.O_RDONLY)
+        lock = os.open(renew_file(n), os.O_RDONLY | (os.O_CREAT if create else 0), 0o600)
     except FileNotFoundError:
         yield
         return
@@ -176,15 +177,20 @@ def forget_claim(n: int) -> list:
     """Delete the claim's record, its renew time and its key pair; the paths deleted. It waits for a renewal in
     flight, so that renewal writes no record back after the deletion."""
     with renew_lock(n):
-        key = key_file(n)
-        gone = []
-        for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
-            try:
-                path.unlink()
-                gone.append(path)
-            except FileNotFoundError:
-                pass
-        return gone
+        return delete_claim(n)
+
+
+def delete_claim(n: int) -> list:
+    """forget_claim for a caller that holds the renew lock."""
+    key = key_file(n)
+    gone = []
+    for path in (claim_file(n), renew_file(n), key, key.with_name(key.name + ".pub")):
+        try:
+            path.unlink()
+            gone.append(path)
+        except FileNotFoundError:
+            pass
+    return gone
 
 
 def within(directory: str, root: str) -> bool:

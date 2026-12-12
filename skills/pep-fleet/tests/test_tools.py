@@ -1,16 +1,20 @@
 """fleet_health, fleet_take_task, fleet_status and fleet_release against the fake broker and the fake GitHub."""
 
 import collections
+import fcntl
 import os
 import shutil
 import socket
 import stat
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, PINS, FleetCase, pepfleet, server, session_of, tools, usage
+from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, server,
+                           session_of, stamp, tools, usage)
+from tests.test_usage import OPUS, Session, tokens
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -427,6 +431,19 @@ class TakeTaskTest(FleetCase):
         [window] = usage.pending()
         self.assertEqual(window["claimed_at"], self.broker.windows[7][-1])
 
+    def test_a_take_that_fails_after_its_claim_ends_the_window_at_its_release(self):
+        (self.box.root / "mise-fails").touch()
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("released the claim again", text)
+        [window] = usage.windows()
+        claimed_at, ended = window["claimed_at"], window["until"]
+        # A renewal the broker answered before the take's release, noted after it, as a hook's on a leftover record.
+        renewed = f"#7: renewed, lease until {stamp(time.time() + 4 * 3600)}"
+        usage.claimed(7, {"claimed_at": claimed_at, "message": renewed})
+        self.assertEqual([window["until"] for window in usage.windows()], [ended])
+        self.assertEqual(usage.released(7, claimed_at), ended)
+
     def test_a_push_url_of_the_checkout_beside_the_brokers_fails_the_take(self):
         self.box.git("config", "remote.origin.pushurl", "git@example.com:acme/vinculum.git", cwd=self.box.checkout)
         text, failed = self.take(issue=7)
@@ -455,6 +472,295 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(self.broker.requests, [])
 
 
+class ReleaseDuringTakeTest(FleetCase):
+    """fleet_take_task on #7 and a release of the claim that comes after the broker answered the take: the window
+    ends at the release, and the claim's record stays stopped or gone, whether the release lands on this machine
+    before the take's writes or during them."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("docker", "mise")
+        self.worktree = self.box.checkout.parent / "work-7-pep-a-tidy-up-of-the-dienste-popup-which"
+
+    def hold(self):
+        """Claim 7 as a session works on it: taken before, with its record, window and renew time."""
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.claimed_at = self.broker.windows[7][-1]
+
+    def window(self):
+        [window] = [window for window in usage.windows() if window["claimed_at"] == self.broker.windows[7][-1]]
+        return window
+
+    def take_racing(self, release):
+        """fleet_take_task on #7 with release run after the broker's answer, while the take installs the toolchain."""
+        real = tools.mise_install
+
+        def mise_install(*args, **kwargs):
+            release()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(tools, "mise_install", mise_install):
+            return self.fleet.call("fleet_take_task", {"issue": 7})
+
+    def claim_py_release(self):
+        """The task skill's `claim.py release` in the worktree: the broker releases the claim, then the hook runs
+        after the Bash call. self.ended is the end the hook noted."""
+        self.broker.claims.discard(7)
+        before = int(time.time())
+        self.release_hook()
+        self.ended = self.window()["until"]
+        self.assertTrue(before <= pepfleet.parse_time(self.ended) <= time.time(), self.ended)
+
+    def release_hook(self):
+        """The hook after the Bash call whose `claim.py release` released #7."""
+        self.hook({"tool_input": {"command": RELEASE},
+                   "tool_response": {"stdout": FakeBroker.RELEASED.format(n=7) + "\n", "stderr": "",
+                                     "interrupted": False}})
+
+    def fleet_release(self):
+        """fleet_release in another session. self.ended is the end it noted."""
+        before = int(time.time())
+        text, failed = tools.Fleet(server.TokenStore(), platform="darwin").call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.ended = self.window()["until"]
+        self.assertTrue(before <= pepfleet.parse_time(self.ended) <= time.time(), self.ended)
+
+    def hook(self, fields=None):
+        result = run_hook({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": str(self.worktree),
+                           "tool_name": "Bash", **(fields or {})})
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+
+    def assert_told_released(self, text):
+        self.assertEqual(text.splitlines()[-1], f"released: #7 was released at {self.ended}, while its worktree was "
+                                                "being made, so this machine does not renew the claim. The worktree "
+                                                "stays; to work on the task, take it again with issue 7.")
+        self.assertNotIn("Start Claude Code", text)
+
+    def assert_gone(self):
+        """No record, renew time or key pair of #7: nothing on this machine renews the claim."""
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.renew_file(7).exists())
+        self.assertFalse(pepfleet.key_file(7).exists())
+        self.assertFalse(pepfleet.key_file(7).with_name("7.pub").exists())
+
+    def test_a_claim_py_release_after_the_takes_renewal_keeps_its_end_and_its_stopped_record(self):
+        self.hold()
+        text, failed = self.take_racing(self.claim_py_release)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.windows[7], [self.claimed_at])  # the broker renewed the claim for the take
+        self.assertEqual(self.window()["until"], self.ended)
+        self.assertEqual(pepfleet.read_claim(7).get("stopped"), f"claim.py release released it at {self.ended}")
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        self.assert_told_released(text)
+        pepfleet.renew_due(7, time.time() - 1)
+        self.hook()
+        self.assertEqual(self.broker.seen("PUT", "/v1/donor/claims/7"), [])
+
+    def test_a_fleet_release_after_the_takes_renewal_keeps_its_end_and_no_record_comes_back(self):
+        self.hold()
+        self.broker.refuse[("POST", "/v1/donor/claims/7/usage")] = (502, "could not record the report; send it again")
+        text, failed = self.take_racing(self.fleet_release)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.windows[7], [self.claimed_at])
+        self.assertEqual(self.window()["until"], self.ended)
+        self.assert_gone()
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        self.assert_told_released(text)
+
+    def test_a_fleet_release_of_a_new_claim_before_the_take_writes_leaves_no_record_renew_time_or_key(self):
+        text, failed = self.take_racing(self.fleet_release)
+        self.assertFalse(failed, text)
+        window = self.window()
+        self.assertEqual((window["until"], window["worktree"]), (self.ended, str(self.worktree)))
+        self.assert_gone()
+        self.assertEqual(self.broker.reports[0][1]["claimed_at"], self.broker.windows[7][-1])
+        self.assertEqual(usage.pending(), [window])  # the release's report knew no worktree
+        self.assert_told_released(text)
+
+    def test_a_fleet_release_before_the_take_notes_its_reused_worktree_leaves_the_sessions_there_to_report(self):
+        branch, _, worktree = tools.plan_worktree(self.box.checkout, 7, self.broker.titles[7], "main")
+        self.assertEqual(worktree, self.worktree)
+        self.box.git("worktree", "add", "-q", str(worktree), "-b", branch, "origin/main", cwd=self.box.checkout)
+        claimed = int(time.time()) - 600
+        self.broker.claimed_at = stamp(claimed)
+        projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects"
+        Session(projects, claimed, worktree).reply(60, usage=tokens(1, 2, 3, 4, 5)).save()  # at work in the claim
+        text, failed = self.take_racing(self.fleet_release)
+        self.assertFalse(failed, text)
+        self.assertIn("from the worktree an earlier take left", text)
+        self.assert_told_released(text)
+        self.assertEqual([(n, body["sessions"]) for n, body in self.broker.reports], [(7, 0)])
+        [due] = usage.pending()
+        self.assertEqual((due["claimed_at"], due["until"], due["worktree"]), (stamp(claimed), self.ended,
+                                                                               str(worktree)))
+        self.assertEqual(usage.report_ended(), [f"#7 from {stamp(claimed)}: reported 1 session from "
+                                                f"{stamp(claimed + 60)} to {stamp(claimed + 60)} on {OPUS}"])
+        self.assertEqual([(n, body["sessions"]) for n, body in self.broker.reports], [(7, 0), (7, 1)])
+        self.assertEqual(usage.pending(), [])
+
+    def late_hook_mark(self) -> str:
+        """Claim 7 held, released by `claim.py release` in a Bash call that goes on, taken again meanwhile, and the
+        hook at the call's end marking the new claim's window. Returns the new claim's claimed_at once a take asks a
+        whole second after the second the mark names."""
+        self.broker.claimed_at = stamp(time.time() - 600)
+        self.hold()
+        self.broker.claimed_at = None
+        self.broker.claims.discard(7)  # claim.py release of the claim, in a Bash call that goes on
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        claimed_at = self.broker.windows[7][-1]
+        self.assertNotEqual(claimed_at, self.claimed_at)
+        self.release_hook()  # once the Bash call ends: it ends the new claim's window, the one the record names
+        marked = usage.released(7, claimed_at)
+        self.assertEqual(pepfleet.read_claim(7)["stopped"], f"claim.py release released it at {marked}")
+        while time.time() < pepfleet.parse_time(marked) + 1:
+            time.sleep(0.05)
+        self.broker.lease = stamp(time.time() + 4 * 3600)
+        return claimed_at
+
+    def test_a_take_asked_after_a_late_claim_py_release_hook_ended_its_new_claim_renews_that_claim_again(self):
+        claimed_at = self.late_hook_mark()
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn("Start Claude Code", text)
+        self.assertEqual(self.broker.windows[7][-1], claimed_at)  # the broker renewed the new claim
+        record = pepfleet.read_claim(7)
+        self.assertEqual(record["claimed_at"], claimed_at)
+        self.assertNotIn("stopped", record)
+        self.assertGreater(pepfleet.renew_file(7).stat().st_mtime, time.time())
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (self.broker.lease, []))
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        pepfleet.renew_due(7, time.time() - 1)
+        self.hook()
+        self.assertEqual(len(self.broker.seen("PUT", "/v1/donor/claims/7")), 1)
+
+    def test_a_claim_py_release_after_a_take_dropped_a_late_hooks_mark_ends_the_window_at_its_own_time(self):
+        claimed_at = self.late_hook_mark()
+        noted = []
+
+        def release():
+            self.broker.claims.discard(7)
+            before = int(time.time())
+            self.release_hook()
+            noted.append((before, time.time()))
+
+        text, failed = self.take_racing(release)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.windows[7][-1], claimed_at)  # the broker renewed the claim for the take
+        [(before, after)] = noted
+        window = self.window()
+        self.ended = window["until"]
+        self.assertTrue(before <= pepfleet.parse_time(self.ended) <= after, self.ended)
+        self.assertEqual(window["released"], [self.ended])
+        self.assert_told_released(text)
+        self.assertIn("stopped", pepfleet.read_claim(7))
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at, claimed_at])
+        pepfleet.renew_due(7, time.time() - 1)
+        self.hook()
+        self.assertEqual(self.broker.seen("PUT", "/v1/donor/claims/7"), [])
+
+    def released_while_writing(self, release):
+        """fleet_take_task on #7, with release run in another thread once the take found no release on the window
+        and before it writes the claim's record. The take writes once release waits for the renew lock or is done."""
+        real_write, real_flock = pepfleet.write_claim, fcntl.flock
+        held = pepfleet.renew_file(7).stat().st_ino
+        settled = threading.Event()
+
+        def run():
+            try:
+                release()
+            finally:
+                settled.set()
+
+        releasing = threading.Thread(target=run)
+
+        def flock(fd, operation):
+            if threading.current_thread() is not releasing or os.fstat(fd).st_ino != held:
+                return real_flock(fd, operation)
+            try:
+                real_flock(fd, operation | fcntl.LOCK_NB)
+            except OSError:
+                settled.set()  # the take holds the lock
+                real_flock(fd, operation)
+
+        def write_claim(record):
+            if threading.current_thread() is not releasing and not releasing.ident:
+                releasing.start()
+                self.assertTrue(settled.wait(30))
+            real_write(record)
+
+        with mock.patch.object(fcntl, "flock", flock), mock.patch.object(pepfleet, "write_claim", write_claim):
+            text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        releasing.join(30)
+        self.assertFalse(releasing.is_alive())
+        return text, failed
+
+    def test_a_claim_py_release_while_the_take_writes_waits_and_stops_the_record_it_wrote(self):
+        self.hold()
+        ended = time.time()
+
+        def release():
+            self.broker.claims.discard(7)
+            load_script(HOOK).end(7, ended)
+
+        text, failed = self.released_while_writing(release)
+        self.assertFalse(failed, text)
+        self.assertIn("Start Claude Code", text)  # the take saw no release, and wrote before it
+        self.assertEqual(self.window()["until"], stamp(ended))
+        self.assertEqual(pepfleet.read_claim(7).get("stopped"), f"claim.py release released it at {stamp(ended)}")
+
+    def test_a_fleet_release_while_the_take_writes_waits_and_deletes_what_it_wrote(self):
+        self.hold()
+        text, failed = self.released_while_writing(self.fleet_release)
+        self.assertFalse(failed, text)
+        self.assertIn("Start Claude Code", text)
+        self.assertEqual(self.window()["until"], self.ended)
+        self.assert_gone()
+
+    def test_a_take_a_fleet_release_outran_keeps_the_key_pair_a_later_take_made(self):
+        self.broker.claimed_at = stamp(time.time() - 600)
+        self.hold()
+        self.broker.claimed_at = None
+        real_lock = pepfleet.renew_lock
+        later, made, go, answers = [], threading.Event(), threading.Event(), []
+
+        def renew_lock(n, create=False):
+            if threading.current_thread() in later:
+                made.set()  # the later take made its key pair and comes to the lock
+                self.assertTrue(go.wait(30))
+            return real_lock(n, create)
+
+        def take():
+            answers.append(tools.Fleet(server.TokenStore(), platform="darwin").call("fleet_take_task", {"issue": 7}))
+
+        def release():
+            if later:
+                return
+            self.fleet_release()
+            later.append(threading.Thread(target=take))
+            later[0].start()
+            self.assertTrue(made.wait(60))
+
+        with mock.patch.object(pepfleet, "renew_lock", renew_lock):
+            text, failed = self.take_racing(release)
+            go.set()
+            later[0].join(60)
+        self.assertFalse(failed, text)
+        self.assert_told_released(text)
+        [(text, failed)] = answers
+        self.assertFalse(failed, text)
+        self.assertIn("Start Claude Code", text)
+        record = pepfleet.read_claim(7)
+        self.assertEqual(record["claimed_at"], self.broker.windows[7][-1])
+        self.assertNotEqual(record["claimed_at"], self.claimed_at)
+        self.assertTrue(Path(record["key"]).exists())
+        self.assertTrue(Path(record["key"] + ".pub").exists())
+
+
 class StatusReleaseTest(FleetCase):
     def setUp(self):
         super().setUp()
@@ -479,6 +785,15 @@ class StatusReleaseTest(FleetCase):
         self.assertEqual(lines[2], f"checkout: {self.box.checkout}")
         self.assertTrue(lines[3].startswith(f"#7 {self.record['branch']}: worktree {self.record['worktree']}, key "
                                             f"{self.record['key']}, taken "))
+
+    def test_a_release_whose_window_cannot_be_noted_still_drops_the_claim_key_and_record(self):
+        with mock.patch.object(usage, "keep", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.fleet.call("fleet_release", {"issue": 7})
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.renew_file(7).exists())
+        self.assertFalse(pepfleet.key_file(7).exists())
 
     def test_release_drops_the_claim_key_and_record_and_keeps_the_worktree(self):
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
