@@ -7,12 +7,16 @@ python3. Its git runs without auto-maintenance and without the system's or the u
 
 from __future__ import annotations
 
+import hashlib
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +24,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -28,6 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "lib"
 BIN = ROOT / "bin"
 HOOK = ROOT / "hooks" / "claim-renew.py"
+REMOTE_HELPER = BIN / "git-remote-pepfleet"
+TOOLCHAIN_HOOK = ROOT / "hooks" / "toolchain-env.py"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
@@ -40,6 +47,8 @@ REPOSITORY = "acme/vinculum"
 LOGIN = "dev@example.com"
 CLAUDE = "2.1.334"
 CODEX = "0.130.0"
+# The toolchain the seeded main pins in .tool-versions.
+PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "bun": "1.4.0"}
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -85,6 +94,60 @@ elif name == "colima":
 elif name in ("claude", "codex"):
     with open(os.path.join(ROOT, "versions", name)) as version:
         print(version.read().strip())
+elif name == "mise":
+    # Pins from the nearest .tool-versions; an install is a directory mise-installs/<tool>/<version>/bin.
+    if os.path.exists(os.path.join(ROOT, "mise-fails")):
+        sys.exit("mise ERROR Failed to install core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 "
+                 "Not Found)\nmise ERROR Version: 2026.12.6 macos-arm64 (2026-12-09)\nmise ERROR Run with --verbose "
+                 "or MISE_VERBOSE=1 for more information")
+    source, here, pins = None, os.getcwd(), []
+    while source is None and here != os.path.dirname(here):
+        if os.path.isfile(os.path.join(here, ".tool-versions")):
+            source = os.path.join(here, ".tool-versions")
+            with open(source) as pinned:
+                pins = sorted(line.split() for line in pinned if len(line.split()) == 2)
+        here = os.path.dirname(here)
+    home = lambda tool, version: os.path.join(ROOT, "mise-installs", tool, version)  # noqa: E731
+    has = lambda tool, version: os.path.isdir(home(tool, version))  # noqa: E731
+    try:
+        with open(os.path.join(ROOT, "mise-inactive")) as inactive:
+            inactive = inactive.read().split()
+    except FileNotFoundError:
+        inactive = []
+    if args == ["install"]:
+        for tool, version in pins:
+            os.makedirs(os.path.join(home(tool, version), "bin"), exist_ok=True)
+    elif args[:1] == ["ls"]:
+        rows = {tool: [{"version": version, "requested_version": version, "install_path": home(tool, version),
+                        "source": {"type": ".tool-versions", "path": source},
+                        "installed": has(tool, version), "active": has(tool, version) and tool not in inactive}]
+                for tool, version in pins}
+        rows["npm:prettier"] = [{"version": "3.9.6", "requested_version": "3.9.6",
+                                 "install_path": home("npm-prettier", "3.9.6"),
+                                 "source": {"type": "mise.toml",
+                                            "path": os.path.join(os.environ["HOME"], ".config", "mise", "config.toml")},
+                                 "installed": True, "active": True}]
+        # As in mise, MISE_<TOOL>_VERSION replaces a config file's request or adds the tool, an alias naming it too.
+        for key, version in sorted(os.environ.items()):
+            if key.startswith("MISE_") and key.endswith("_VERSION"):
+                tool = key[len("MISE_"):-len("_VERSION")].lower()
+                tool = {"nodejs": "node"}.get(tool, tool)
+                rows[tool] = [{"version": version, "requested_version": version, "install_path": home(tool, version),
+                               "source": {"type": "environment", "key": key, "value": version},
+                               "installed": has(tool, version), "active": has(tool, version)}]
+        print(json.dumps(rows))
+    elif args == ["bin-paths"]:
+        print("\n".join(os.path.join(home(tool, version), "bin") for tool, version in pins if has(tool, version)))
+    elif args == ["env", "--json"]:
+        bins = [os.path.join(home(tool, version), "bin") for tool, version in pins if has(tool, version)]
+        env = {"PATH": os.pathsep.join([*bins, os.environ.get("PATH", "")])}
+        env.update({"JAVA_HOME": home(tool, version) for tool, version in pins if tool == "java" and has(tool, version)})
+        try:
+            with open(os.path.join(ROOT, "mise-env.json")) as more:
+                env.update(json.load(more))
+        except FileNotFoundError:
+            pass
+        print(json.dumps(env))
 '''
 
 
@@ -126,8 +189,16 @@ class Sandbox:
     def fake(self, *names: str, directory: Path | None = None) -> None:
         for name in names:
             path = (directory or self.fakes) / name
-            path.write_text(FAKE.format(python=sys.executable, root=str(self.root)))
+            path.write_text(FAKE.replace("{python}", sys.executable).replace("{root!r}", repr(str(self.root))))
             path.chmod(0o755)
+
+    def mise_home(self, tool: str, version: str) -> Path:
+        """Where the fake mise installs a tool."""
+        return self.root / "mise-installs" / tool / version
+
+    def mise_installed(self, tool: str, version: str) -> None:
+        """A tool installed where the fake mise looks."""
+        (self.mise_home(tool, version) / "bin").mkdir(parents=True, exist_ok=True)
 
     def calls(self) -> list:
         try:
@@ -159,6 +230,7 @@ class Sandbox:
         (seed / "_fleet" / "versions.json").write_text(json.dumps(
             {"claude": {"version": CLAUDE}, "codex": {"version": CODEX}, "t3": {"version": "0.1.9"}}))
         (seed / "README.md").write_text("vinculum\n")
+        (seed / ".tool-versions").write_text("".join(f"{tool} {version}\n" for tool, version in PINS.items()))
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", "seed", cwd=seed)
         self.github.parent.mkdir(parents=True)
@@ -199,8 +271,28 @@ MODEL_FIELDS = {"input", "output", "cache_read", "cache_write_5m", "cache_write_
 MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.-]{0,56}")
 
 
+def load_script(path: Path):
+    """A script imported as a module, for a test that calls its functions. The source loader is named, as a script in
+    bin/ has no .py suffix to choose one by."""
+    loader = importlib.machinery.SourceFileLoader(path.stem.replace("-", "_"), str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def session_of(n: int) -> str:
+    """The claim session the fake broker names for issue n, a UUID as the broker's."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"donor-dev/{REPOSITORY}#{n}"))
+
+
 class FakeBroker:
-    """The broker's donor routes and GitHub's issue route, on 127.0.0.1. Pushes land in the sandbox's GitHub."""
+    """The broker's donor routes and GitHub's issue route, on 127.0.0.1. Pushes land in the sandbox's GitHub.
+
+    bases names an issue's base branch, main otherwise; omit names the fields a claim answer leaves out, as an older
+    broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
+    connection; drop_push closes a push's connection without an answer."""
+
+    RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
 
     def __init__(self, box: Sandbox):
         self.box = box
@@ -208,8 +300,10 @@ class FakeBroker:
         self.whoami = {"login": LOGIN, "handle": "dev", "host": "donor-dev", "kind": "lender",
                        "named_kind": "team developer"}
         self.next = {"issue": 42, "title": "Make the thing work", "url": "https://example.com/issues/42",
-                     "kind": "lender"}
+                     "kind": "lender", "base_branch": "main"}
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
+        self.bases = {}
+        self.omit = set()
         self.claims = set()
         # The broker's claim windows: per issue the claimed_at of each, the live claim's last. claimed_at names the
         # next window's start, now when None; keeps_windows False answers claimed_at null, as before the broker kept
@@ -222,6 +316,8 @@ class FakeBroker:
         self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
         self.pushes = []
+        self.max_bundle = None
+        self.drop_push = False
         self.minted = 0
         self.lock = threading.Lock()
         broker = self
@@ -261,23 +357,45 @@ class FakeBroker:
         parsed = urllib.parse.urlsplit(handler.path)
         query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         length = int(handler.headers.get("Content-Length") or 0)
-        body = handler.rfile.read(length) if length else b""
-        entry = {"method": method, "path": parsed.path, "query": query, "length": len(body),
+        entry = {"method": method, "path": parsed.path, "query": query, "length": length,
                  "authorization": handler.headers.get("Authorization"),
-                 "content_type": handler.headers.get("Content-Type"), "body": body}
+                 "content_type": handler.headers.get("Content-Type")}
         with self.lock:
             self.requests.append(entry)
         if (method, parsed.path) in self.hold:
             self.hold[(method, parsed.path)].wait(30)
-        status, answer = self.route(method, parsed.path, query, body)
+        if (method, parsed.path) == ("POST", "/v1/donor/push") and \
+                (self.drop_push or (self.max_bundle is not None and length > self.max_bundle)):
+            self.cut(handler, length)
+            return
+        body = handler.rfile.read(length) if length else b""
+        entry["body"] = body
+        status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
+        self.answer(handler, status, answer)
+
+    @staticmethod
+    def answer(handler, status: int, answer: dict, close: bool = False) -> None:
         data = json.dumps(answer).encode()
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
+        if close:
+            handler.send_header("Connection", "close")
         handler.end_headers()
         handler.wfile.write(data)
 
-    def route(self, method: str, path: str, query: dict, body: bytes):
+    def cut(self, handler, length: int) -> None:
+        """A push read in part: refused as Go's http.MaxBytesReader and closeWriteAndWait do, or dropped."""
+        handler.rfile.read(min(length, 64 * 1024))
+        handler.close_connection = True
+        if self.drop_push:
+            return  # the close with the body unread resets the connection
+        self.answer(handler, 413, {"error": f"the bundle is larger than {self.max_bundle >> 20} MiB"}, close=True)
+        handler.wfile.flush()
+        handler.connection.shutdown(socket.SHUT_WR)
+        time.sleep(0.5)
+
+    def route(self, method: str, path: str, query: dict, body: bytes, content_type: str):
         if (method, path) in self.refuse:
             status, message = self.refuse[(method, path)]
             return status, {"error": message}
@@ -293,17 +411,21 @@ class FakeBroker:
         if parts[:3] == ["v1", "donor", "claims"] and len(parts) == 4 and parts[3].isdigit():
             n = int(parts[3])
             lease = self.lease or stamp(time.time() + 4 * 3600)
+            fields = {"session": session_of(n), "base_branch": self.bases.get(n, "main")}
             if method == "POST":
+                result = "renewed" if n in self.claims else "created"
                 if n not in self.claims and self.keeps_windows:
                     self.windows.setdefault(n, []).append(self.claimed_at or stamp(time.time()))
                 self.claims.add(n)
-                return 201, self.answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}")
+                answer = {**self.claim_answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}"), **fields,
+                          "result": result}
+                return 201, {key: value for key, value in answer.items() if key not in self.omit}
             if n not in self.claims:
                 return 403, {"error": f"#{n} is not your claim"}
             if method == "DELETE":
                 self.claims.discard(n)
-                return 200, self.answer(n, f"#{n}: released the claim")
-            return 200, self.answer(n, f"#{n}: renewed, lease until {lease}")
+                return 200, self.claim_answer(n, self.RELEASED.format(n=n))
+            return 200, {**self.claim_answer(n, f"#{n}: renewed, lease until {lease}"), **fields}
         if method == "POST" and parts[:3] == ["v1", "donor", "claims"] and parts[4:] == ["usage"]:
             return self.usage(int(parts[3]), body)
         if method == "POST" and path == "/v1/donor/token":
@@ -318,7 +440,7 @@ class FakeBroker:
             return 201, {"token": token, "expires_at": rfc3339(3600), "permissions": {"contents": "read"},
                          "repository": REPOSITORY}
         if method == "POST" and path == "/v1/donor/push":
-            return self.push(query, body)
+            return self.push(query, body, content_type)
         if method == "GET" and parts[:3] == ["repos", *REPOSITORY.split("/")] and parts[3:4] == ["issues"]:
             n = int(parts[4])
             if n not in self.titles:
@@ -326,7 +448,7 @@ class FakeBroker:
             return 200, {"number": n, "title": self.titles[n], "html_url": f"https://example.com/issues/{n}"}
         return 404, {"error": f"no route {method} {path}"}
 
-    def answer(self, n: int, message: str) -> dict:
+    def claim_answer(self, n: int, message: str) -> dict:
         claimed_at = self.windows[n][-1] if self.keeps_windows and self.windows.get(n) else None
         return {"issue": n, "holder": "claude/donor-dev", "message": message, "claimed_at": claimed_at}
 
@@ -351,14 +473,27 @@ class FakeBroker:
             self.reports.append((n, report))
         return 200, {"issue": n, "claimed_at": report["claimed_at"], "reported": True}
 
-    def push(self, query: dict, body: bytes):
+    def push(self, query: dict, body: bytes, content_type: str):
         issue, lease = int(query["issue"]), query.get("lease")
         if issue not in self.claims:
             return 403, {"error": f"no live claim of yours on #{issue}"}
+        lfs = None
+        if content_type.startswith("multipart/form-data"):
+            parts = multipart_parts(content_type, body)
+            if not parts or parts[0][0] != "bundle" or parts[0][1] is not None:
+                return 422, {"error": "the first part is the bundle"}
+            body, lfs = parts[0][2], {}
+            for name, oid, content in parts[1:]:
+                if name != "lfs" or hashlib.sha256(content).hexdigest() != oid:
+                    return 422, {"error": f"the part {name} {oid} is no LFS object of its oid"}
+                lfs[oid] = content
+        elif content_type != "application/octet-stream":
+            return 415, {"error": f"no body of {content_type}"}
         header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
         prerequisites = [line[1:41] for line in header if line.startswith("-")]
         heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
-        record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites}
+        record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites,
+                  "content_type": content_type.split(";")[0], "lfs": lfs}
         self.pushes.append(record)
         if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{issue}-"):
             return 422, {"error": "the bundle holds one ref, the claim's branch"}
@@ -381,7 +516,30 @@ class FakeBroker:
             run("update-ref", "-d", "refs/incoming/x")
         finally:
             os.unlink(stream.name)
-        return 200, {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
+        answer = {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
+        return 200, answer if lfs is None else {**answer, "lfs": len(lfs)}
+
+
+def multipart_parts(content_type: str, body: bytes) -> list:
+    """(name, filename, content) of each part of a multipart/form-data body, strict about the CRLFs."""
+    found = re.search(r'boundary="?([^";]+)"?', content_type)
+    if not found:
+        return []
+    delimiter = b"\r\n--" + found.group(1).encode()
+    chunks = (b"\r\n" + body).split(delimiter)
+    if chunks[0] or not chunks[-1].startswith(b"--"):
+        return []
+    parts = []
+    for chunk in chunks[1:-1]:
+        head, separator, content = chunk.partition(b"\r\n\r\n")
+        disposition = next((line for line in head.decode().split("\r\n")
+                            if line.lower().startswith("content-disposition: form-data;")), "")
+        name = re.search(r'; name="([^"]*)"', disposition)
+        filename = re.search(r'; filename="([^"]*)"', disposition)
+        if not (separator and head.startswith(b"\r\n") and name):
+            return []
+        parts.append((name.group(1), filename.group(1) if filename else None, content))
+    return parts
 
 
 class FleetCase(unittest.TestCase):

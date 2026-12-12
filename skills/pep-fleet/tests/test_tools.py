@@ -2,6 +2,7 @@
 
 import collections
 import os
+import shutil
 import socket
 import stat
 import time
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, FleetCase, pepfleet, server, tools, usage
+from tests.support import LOGIN, PINS, FleetCase, pepfleet, server, session_of, tools, usage
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -20,9 +21,11 @@ class HealthTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("tailscale", "docker", "claude", "codex")
+        self.box.fake("tailscale", "docker", "claude", "codex", "mise")
         self.box.tailscale()
         self.box.docker_up()
+        for tool, version in PINS.items():
+            self.box.mise_installed(tool, version)
         patcher = mock.patch.object(tools.shutil, "disk_usage", return_value=PLENTY)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -41,11 +44,13 @@ class HealthTest(FleetCase):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
         self.assertEqual([line.split(":")[0] for line in lines],
-                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS docker", "PASS disk",
-                          "PASS checkout", "PASS token", "capabilities"])
+                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker",
+                          "PASS disk", "PASS checkout", "PASS token", "capabilities"])
         self.assertIn(f"logged in as {LOGIN}", checks["PASS tailnet"])
         self.assertIn(f"{self.broker.url} knows you as {LOGIN}, a lender", checks["PASS broker"])
         self.assertIn("claude 2.1.334, codex 0.130.0 as pinned", checks["PASS versions"])
+        self.assertEqual(checks["PASS toolchain"], "PASS toolchain: bun 1.4.0, java temurin-25.0.4.1+1.0.LTS, "
+                                                   "mvnd 1.0.6, node 26.8.1 as the checkout pins")
         self.assertIn("200.0 GB free of 500.0 GB (40%)", checks["PASS disk"])
         self.assertIn("clean main at", checks["PASS checkout"])
         self.assertIn("a read token for acme/vinculum mints", checks["PASS token"])
@@ -78,6 +83,69 @@ class HealthTest(FleetCase):
         checks, _, _ = self.health()
         self.assertIn("claude 2.1.400 (pinned 2.1.334)", checks["FAIL versions"])
 
+    def test_the_toolchain_runs_mise_in_the_checkout(self):
+        self.health()
+        mise = [call for call in self.box.calls() if call[0] == "mise"]
+        self.assertEqual(mise, [["mise", "ls", "--current", "--json", str(self.box.checkout), None]])
+
+    def test_a_tool_off_the_checkouts_pin_fails_naming_each(self):
+        shutil.rmtree(self.box.mise_home("node", PINS["node"]))
+        self.box.mise_installed("node", "26.8.0")
+        shutil.rmtree(self.box.mise_home("java", PINS["java"]))
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: java temurin-25.0.4.1+1.0.LTS not installed: run "
+                                                   "fleet_setup; node 26.8.1 not installed: run fleet_setup")
+
+    def test_a_tool_a_variable_sets_over_the_checkouts_pin_fails(self):
+        self.box.mise_installed("node", "26.8.0")
+        with mock.patch.dict(os.environ, {"MISE_NODE_VERSION": "26.8.0"}):
+            checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: node 26.8.0 set by MISE_NODE_VERSION, which "
+                                                   "overrides the checkout's pin: unset it")
+
+    def test_a_variable_under_an_alias_of_a_pinned_tool_fails(self):
+        self.box.mise_installed("node", "26.8.0")
+        with mock.patch.dict(os.environ, {"MISE_NODEJS_VERSION": "26.8.0"}):
+            checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: node 26.8.0 set by MISE_NODEJS_VERSION, which "
+                                                   "overrides the checkout's pin: unset it")
+
+    def test_a_tool_a_variable_sets_that_the_checkout_does_not_pin_passes(self):
+        with mock.patch.dict(os.environ, {"MISE_PYTHON_VERSION": "3.13.1"}):
+            checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS toolchain"], "PASS toolchain: bun 1.4.0, java temurin-25.0.4.1+1.0.LTS, "
+                                                   "mvnd 1.0.6, node 26.8.1 as the checkout pins")
+
+    def test_a_pinned_tool_mise_does_not_activate_fails(self):
+        (self.box.root / "mise-inactive").write_text("mvnd\n")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], f"FAIL toolchain: mvnd 1.0.6 installed but not active in "
+                                                   f"{self.box.checkout}")
+
+    def test_a_checkout_without_pins_fails_and_says_to_pull_main(self):
+        self.box.git("rm", "-q", ".tool-versions", cwd=self.box.checkout)
+        self.box.git("commit", "-q", "-m", "no pins", cwd=self.box.checkout)
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], f"FAIL toolchain: {self.box.checkout} pins no tool for mise: pull "
+                                                   "main there, then run fleet_setup")
+
+    def test_without_mise_the_toolchain_fails(self):
+        os.unlink(self.box.fakes / "mise")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: mise is not installed: run fleet_setup")
+
+    def test_a_mise_that_fails_gives_its_error_line(self):
+        (self.box.root / "mise-fails").touch()
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: mise ls --current exited 1: Failed to install "
+                                                   "core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 "
+                                                   "Not Found)")
+
     def test_without_docker_the_line_fails_and_no_capability_is_offered(self):
         os.unlink(self.box.root / "docker-up")
         checks, _, failed = self.health()
@@ -102,7 +170,7 @@ class TakeTaskTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("docker")
+        self.box.fake("docker", "mise")
         self.box.docker_up()
 
     def take(self, **arguments):
@@ -127,16 +195,172 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
         with self.assertRaises(AssertionError):
             self.box.git("config", "--get", "remote.origin.pushurl", cwd=self.box.checkout)
+        lfs = "https://pep-fleet.invalid/7"
+        lines = self.box.git("config", "--worktree", "--get-regexp", r"^lfs\.", cwd=worktree).splitlines()
+        self.assertEqual(dict(line.split(" ", 1) for line in lines), {
+            "lfs.pushurl": lfs, f"lfs.{lfs}.standalonetransferagent": "pepfleet", f"lfs.{lfs}.locksverify": "false",
+            "lfs.customtransfer.pepfleet.path": "git-lfs-pepfleet", "lfs.customtransfer.pepfleet.concurrent": "false",
+            "lfs.allowincompletepush": "true"})
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get", "lfs.pushurl", cwd=self.box.checkout)
         key = pepfleet.key_file(7)
         self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
         self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 "))
         record = pepfleet.read_claim(7)
-        self.assertEqual({k: record[k] for k in ("issue", "branch", "worktree", "key", "holder")},
+        self.assertEqual({k: record[k] for k in ("issue", "branch", "worktree", "key", "holder", "session",
+                                                 "base_branch")},
                          {"issue": 7, "branch": branch, "worktree": str(worktree), "key": str(key),
-                          "holder": "claude/donor-dev"})
+                          "holder": "claude/donor-dev", "session": session_of(7), "base_branch": "main"})
         self.assertGreater(pepfleet.renew_file(7).stat().st_mtime, time.time() + pepfleet.RENEW_EVERY - 60)
-        self.assertIn(f"worktree: {worktree} on {branch}, from origin/main", text)
-        self.assertTrue(text.endswith("Run task #7 per the `task` skill"))
+        self.assertIn(f"worktree: {worktree} on {branch}, from origin/main\ntoolchain: mise install done in the "
+                      "worktree\n", text)
+
+    def test_the_prompt_is_the_dispatchers_with_the_claims_session(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {worktree} and say: Run task #7 with the "
+                                                f"`task` skill. Your claim session id is {session_of(7)}.")
+
+    def base_branch(self, name):
+        """A branch name on GitHub, one commit on top of main, as the base branch of #7; its sha."""
+        self.broker.bases[7] = name
+        return self.box.github_branch(name, {"base.txt": f"{name}\n"})
+
+    def test_the_worktree_starts_from_the_issues_base_branch(self):
+        base = self.base_branch("feature/planblatt")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), base)
+        self.assertIn("from origin/feature/planblatt", text)
+        self.assertEqual(pepfleet.read_claim(7)["base_branch"], "feature/planblatt")
+
+    def test_a_checkout_cloned_over_ssh_takes_from_its_origin_and_keeps_its_credentials(self):
+        ssh = "git@github.com:acme/vinculum.git"
+        self.box.git("remote", "set-url", "origin", ssh, cwd=self.box.checkout)
+        # git reaches the fake GitHub for the SSH URL, as the developer's key reaches github.com.
+        self.box.git("config", f"url.file://{self.box.github}.insteadOf", ssh, cwd=self.box.checkout)
+        base = self.base_branch("feature/planblatt")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), base)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
+        self.assertTrue(text.endswith(f"Your claim session id is {session_of(7)}."), text)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.url", cwd=self.box.checkout), ssh)
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get-regexp", r"^credential\.|^lfs\.", cwd=self.box.checkout)
+
+    def test_a_branch_the_base_branch_holds_is_merged_work_not_an_earlier_attempt(self):
+        merged = self.box.github_branch("7-merged-attempt", {"work.txt": "merged\n"})
+        self.broker.bases[7] = "feature/planblatt"
+        self.box.git("-C", str(self.box.github), "branch", "feature/planblatt", merged)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("symbolic-ref", "--short", "HEAD", cwd=worktree),
+                         "7-pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), merged)
+        self.assertIn("from origin/feature/planblatt", text)
+
+    def test_a_base_branch_origin_lacks_fails_the_take_and_releases_the_claim(self):
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("claimed #7, then failed: origin has no branch feature/gone, the issue's base branch", text)
+        self.assertIn("released the claim again", text)
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_broker_without_a_session_is_too_old_and_the_claim_is_released(self):
+        self.broker.omit = {"session", "base_branch", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("names no claim session", text)
+        self.assertIn("the broker is older than this plugin", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_broker_without_a_result_keeps_a_claim_this_machine_held(self):
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.omit = {"session", "base_branch", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed", text)
+        self.assertIn("the broker is older than this plugin", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).exists())
+
+    def test_a_broker_without_a_base_branch_starts_from_main(self):
+        self.broker.omit = {"base_branch"}
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertIn("from origin/main", text)
+        self.assertEqual(pepfleet.read_claim(7)["base_branch"], "main")
+
+    def test_a_new_claim_gets_a_fresh_key_pair_in_place_of_a_leftover_one(self):
+        key = pepfleet.key_file(7)
+        key.write_text("left over\n")
+        key.with_name("7.pub").write_text("ssh-ed25519 left over\n")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertNotEqual(key.read_text(), "left over\n")
+        self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 AAAA"))
+
+    def test_a_renewed_claim_keeps_its_key_pair(self):
+        self.assertFalse(self.take(issue=7)[1])
+        key = pepfleet.key_file(7)
+        pair = key.read_text(), key.with_name("7.pub").read_text()
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual((key.read_text(), key.with_name("7.pub").read_text()), pair)
+
+    def test_a_renewed_claim_without_a_key_on_this_machine_gets_one(self):
+        self.broker.claims.add(7)  # the claim a session on another machine took
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertTrue(pepfleet.key_file(7).with_name("7.pub").read_text().startswith("ssh-ed25519 "))
+
+    def test_a_failure_after_renewing_a_claim_keeps_it_though_this_machine_has_no_record(self):
+        self.broker.claims.add(7)
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed: origin has no branch feature/gone", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+
+    def test_the_worktree_gets_its_toolchain_installed(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = pepfleet.read_claim(7)["worktree"]
+        self.assertEqual([call for call in self.box.calls() if call[0] == "mise"],
+                         [["mise", "install", worktree, "1"]])
+        self.assertTrue(self.box.mise_home("java", PINS["java"]).is_dir())
+
+    def test_a_failed_toolchain_install_releases_the_claim_with_mises_message(self):
+        (self.box.root / "mise-fails").touch()
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text, f"claimed #7, then failed: no toolchain in {worktree}: mise install exited 1: Failed "
+                               "to install core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 Not "
+                               f"Found). released the claim again. The worktree {worktree} stays.")
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_without_mise_no_task_is_claimed(self):
+        os.unlink(self.box.fakes / "mise")
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertEqual(text, "mise is not installed, and the task's worktree needs its toolchain: run fleet_setup "
+                               "first")
+        self.assertEqual(self.broker.requests, [])
 
     def test_no_argument_takes_the_next_task_with_the_machines_capabilities(self):
         text, failed = self.take()
@@ -236,7 +460,7 @@ class StatusReleaseTest(FleetCase):
         super().setUp()
         self.box.make_github()
         self.box.clone()
-        self.box.fake("docker")
+        self.box.fake("docker", "mise")
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertFalse(failed, text)
         self.record = pepfleet.read_claim(7)
@@ -264,6 +488,7 @@ class StatusReleaseTest(FleetCase):
         self.assertFalse(pepfleet.key_file(7).exists())
         self.assertFalse(Path(str(pepfleet.key_file(7)) + ".pub").exists())
         self.assertTrue(Path(self.record["worktree"]).is_dir())
+        self.assertEqual(self.lines(text)[0], self.broker.RELEASED.format(n=7))
         self.assertIn(f"the worktree {self.record['worktree']} stays", text)
         self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
 
@@ -290,7 +515,7 @@ class StatusReleaseTest(FleetCase):
         self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertTrue(failed)
-        self.assertIn("claimed #7 again, then failed", text)
+        self.assertIn("renewed your claim on #7, then failed", text)
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
         self.assertIsNotNone(pepfleet.read_claim(7))

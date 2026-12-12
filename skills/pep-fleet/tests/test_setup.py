@@ -4,7 +4,7 @@ import os
 import subprocess
 import unittest
 
-from tests.support import LOGIN, FleetCase, pepfleet, tools
+from tests.support import LOGIN, PINS, FleetCase, pepfleet, tools
 
 
 class SetupTest(FleetCase):
@@ -44,6 +44,19 @@ class SetupTest(FleetCase):
         self.assertEqual(pepfleet.config(), {"checkout": str(self.box.checkout)})
         again, _ = self.setup_lines()
         self.assertIn(f"vinculum: present at {self.box.checkout}", again)
+
+    def test_the_checkouts_pins_are_installed_and_a_failure_is_mises_error_line(self):
+        self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")
+        self.box.docker_up()
+        self.box.clone()
+        lines, failed = self.setup_lines()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertTrue((self.box.mise_home("node", PINS["node"]) / "bin").is_dir())
+        (self.box.root / "mise-fails").touch()
+        lines, failed = self.setup_lines()
+        self.assertTrue(failed)
+        self.assertEqual(lines[-1], "mise install: failed: mise install exited 1: Failed to install "
+                                    "core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 Not Found)")
 
     def test_a_checkout_with_lfs_pointers_left_pulls_them(self):
         self.box.fake("tailscale", "docker", "gh", "git-lfs", "mise")

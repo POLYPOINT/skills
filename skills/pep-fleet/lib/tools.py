@@ -13,6 +13,7 @@ import shutil
 import sys
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 
 import pepfleet
@@ -35,6 +36,8 @@ VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
 SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
+PROMPT = "Run task #{issue} with the `task` skill. Your claim session id is {session}."
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -47,12 +50,13 @@ TOOLS = [
                       "description": "Where the vinculum checkout is or goes; default PEP_FLEET_CHECKOUT, else "
                                      "~/repos/vinculum."}}}},
     {"name": "fleet_health",
-     "description": "Check this machine: tailnet login, broker, tool versions, Docker, free disk, checkout, read "
-                    "token. One PASS or FAIL line per check, then the capabilities it offers.",
+     "description": "Check this machine: tailnet login, broker, tool versions, the checkout's mise toolchain, "
+                    "Docker, free disk, checkout, read token. One PASS or FAIL line per check, then the capabilities "
+                    "it offers.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
-     "description": "Claim a fleet task through the broker and make its worktree: the next free one, a named "
-                    "issue, or the next free one under a feature.",
+     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
+                    "the next free one, a named issue, or the next free one under a feature.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The issue to take."},
          "feature": {"type": "integer", "minimum": 1,
@@ -62,8 +66,9 @@ TOOLS = [
                     "key, and the usage reports still to send.",
      "inputSchema": _NONE},
     {"name": "fleet_release",
-     "description": "Release a claim: the broker drops it, its SSH key pair and local record go, and the Claude "
-                    "usage of the sessions that began in its worktree goes to the broker. The worktree stays.",
+     "description": "Release a claim: the broker drops it and says who goes on with the issue, its SSH key pair "
+                    "and local record go, and the Claude usage of the sessions that began in its worktree goes to the "
+                    "broker. The worktree stays.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issue"], "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."}}}},
 ]
@@ -91,22 +96,31 @@ def slug(title: str) -> str:
     return text or "task"
 
 
-def plan_worktree(checkout: Path, issue: int, title: str) -> tuple:
+def plan_worktree(checkout: Path, issue: int, title: str, base: str) -> tuple:
     """(branch, start, worktree) as the fleet's dispatcher plans them: a branch an earlier attempt pushed wins, the
-    one named after the title, else the newest; otherwise the title's branch starts from origin/main."""
+    one named after the title, else the newest; otherwise the title's branch starts from origin/<base>. A branch
+    origin/<base> already contains is merged work, not an earlier attempt."""
     prefix = f"{issue}-"
     own = prefix + slug(title)
     listed = git(checkout, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=3)",
-                 "--no-merged=origin/main", f"refs/remotes/origin/{prefix}*")
+                 f"--no-merged=origin/{base}", f"refs/remotes/origin/{prefix}*")
     pushed = listed.stdout.split()
     if own in pushed:
         branch, start = own, f"origin/{own}"
     elif pushed:
         branch, start = pushed[0], f"origin/{pushed[0]}"
     else:
-        branch, start = own, "origin/main"
+        branch, start = own, f"origin/{base}"
     directory = re.sub(r"[^A-Za-z0-9._-]+", "-", branch[len(prefix):])
     return branch, start, checkout.parent / f"work-{issue}-{directory}"
+
+
+def is_uuid(text) -> bool:
+    try:
+        uuid.UUID(text)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
 
 
 def a(noun) -> str:
@@ -196,10 +210,9 @@ class Fleet:
             pepfleet.save_config(checkout=str(target))
         mise = self._formula(brew, extra, "mise", say)
         if mise and cloned:
-            result = run([mise, "install"], cwd=str(target), timeout=CLONE_SECONDS, extra_path=extra,
-                         extra_env={"MISE_YES": "1"})
-            if result.returncode:
-                say("mise install", f"failed: {failure(result)}", True)
+            why = mise_install(mise, target, CLONE_SECONDS, extra)
+            if why:
+                say("mise install", f"failed: {why}", True)
             else:
                 say("mise install", f"done in {target}")
         elif mise:
@@ -345,6 +358,7 @@ class Fleet:
         rows.append(("broker", *broker))
         checkout = pepfleet.checkout_path()
         rows.append(("versions", *self._versions(checkout)))
+        rows.append(("toolchain", *self._toolchain(checkout)))
         docker = docker_answers()
         rows.append(("docker", docker, "docker info answers" if docker else "docker info does not answer: start "
                      "your Docker engine, or run fleet_setup"))
@@ -395,6 +409,53 @@ class Fleet:
         return True, ", ".join(have) + " as pinned" + "".join(f"; {note}" for note in notes)
 
     @staticmethod
+    def _toolchain(checkout: Path) -> tuple:
+        """The tools the checkout pins for mise, each installed and active at its pin. The pins are the rows of
+        `mise ls --current` that a config file in the checkout's root requests, found by path rather than by a scope
+        flag: older mise lacks --no-global, and mise 2027.7 removes its old name --local. A MISE_<TOOL>_VERSION
+        variable replaces a config file's request, so the pins come from a listing without those variables, and a
+        pin one of them replaces fails. mise, not this check, maps a variable to its tool: MISE_NODEJS_VERSION sets
+        node."""
+        mise = mise_cli()
+        if mise is None:
+            return False, "mise is not installed: run fleet_setup"
+        if not (checkout / ".git").exists():
+            return False, f"no checkout at {checkout}: run fleet_setup"
+        current, why = mise_current(mise, checkout)
+        if why:
+            return False, why
+        variables = {name: None for name in os.environ if name.startswith("MISE_") and name.endswith("_VERSION")}
+        requested, why = mise_current(mise, checkout, variables) if variables else (current, None)
+        if why:
+            return False, why
+        root = os.path.realpath(checkout)
+
+        def of_checkout(row: dict) -> bool:
+            path = (row.get("source") or {}).get("path")
+            return isinstance(path, str) and os.path.dirname(os.path.realpath(path)) == root
+
+        pinned, problems = [], []
+        for tool, rows in requested.items():
+            if not any(of_checkout(row) for row in rows):
+                continue
+            for row in current.get(tool, []):
+                pin = f"{tool} {row.get('version')}"
+                if not of_checkout(row):
+                    problems.append(f"{pin} set by {(row.get('source') or {}).get('key')}, which overrides the "
+                                    "checkout's pin: unset it")
+                elif not row.get("installed"):
+                    problems.append(f"{pin} not installed: run fleet_setup")
+                elif not row.get("active"):
+                    problems.append(f"{pin} installed but not active in {checkout}")
+                else:
+                    pinned.append(pin)
+        if problems:
+            return False, "; ".join(problems)
+        if not pinned:
+            return False, f"{checkout} pins no tool for mise: pull main there, then run fleet_setup"
+        return True, ", ".join(pinned) + " as the checkout pins"
+
+    @staticmethod
     def _disk() -> tuple:
         try:
             usage = shutil.disk_usage(str(Path.home()))
@@ -437,6 +498,10 @@ class Fleet:
         checkout = pepfleet.checkout_path()
         if not (checkout / ".git").exists():
             raise FleetError(f"no checkout at {checkout}: run fleet_setup first")
+        mise = mise_cli()
+        if mise is None:
+            raise FleetError("mise is not installed, and the task's worktree needs its toolchain: run fleet_setup "
+                             "first")
         named = issue is not None or feature is not None
         title = url = None
         if issue is None:
@@ -455,16 +520,19 @@ class Fleet:
         except FleetError as error:
             raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
+        # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work. A
+        # broker older than the result field renews one without saying so: a claim this machine held counts as renewed.
+        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and held)
         made = {}
         try:
-            return self._prepare(checkout, issue, title, url, claimed, made), False
+            return self._prepare(checkout, mise, issue, title, url, claimed, renewed, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
-            if held:
-                raise FleetError(f"claimed #{issue} again, then failed: {why}. The claim, its record and its key "
-                                 "stay, as this machine held them before; take it again, or run fleet_release with "
-                                 f"issue {issue}.{left}") from None
+            if renewed:
+                raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as it was "
+                                 "yours before; take it again, or run fleet_release with issue "
+                                 f"{issue}.{left}") from None
             try:
                 pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
                 released = "released the claim again"
@@ -478,12 +546,24 @@ class Fleet:
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
-    def _prepare(self, checkout: Path, issue: int, title, url, claimed: dict, made: dict) -> str:
+    def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, renewed: bool,
+                 made: dict) -> str:
+        session = claimed.get("session")
+        if not is_uuid(session):
+            raise FleetError("the broker's claim answer names no claim session, so the task skill could not take the "
+                             "claim: the broker is older than this plugin; ask a fleet operator to update it")
+        base = claimed.get("base_branch", "main")  # a broker older than the base branch field
+        if not isinstance(base, str) or not base or \
+                git(checkout, "check-ref-format", f"refs/heads/{base}", check=False).returncode:
+            raise FleetError(f"the broker's claim answer names no base branch git takes: {base!r}")
         if not isinstance(title, str) or not title:
             title, url = self._issue(issue)
         git(checkout, "fetch", "--prune", "--quiet", "origin")
         self._fast_forward(checkout)
-        branch, start, worktree = plan_worktree(checkout, issue, title)
+        if git(checkout, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}",
+               check=False).returncode:
+            raise FleetError(f"origin has no branch {base}, the issue's base branch")
+        branch, start, worktree = plan_worktree(checkout, issue, title, base)
         if worktree.exists():
             if branch_of(worktree) != branch:
                 raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
@@ -499,6 +579,19 @@ class Fleet:
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
         # The broker pushes the claim's branch only, so a global push.followTags would fail every push on a tag.
         git(worktree, "config", "--worktree", "push.followTags", "false")
+        # git-lfs's pre-push hook uploads to lfs.pushurl, ahead of lfs.url and origin's URL, through that URL's
+        # standalone agent, which sends nothing: git-remote-pepfleet carries the objects to the broker. The .invalid
+        # host never resolves (RFC 2606), so a push the agent misses uploads nowhere, and downloads keep the
+        # checkout's endpoint: lfs.url, or in a clone over SSH the one git-lfs derives from origin. Without
+        # concurrent=false git-lfs starts one agent per transfer slot, eight by default. With no LFS server to ask,
+        # git-lfs would refuse a pointer whose object is not local even when GitHub has it; the broker checks that.
+        lfs = f"https://pep-fleet.invalid/{issue}"
+        for key, value in (("lfs.pushurl", lfs), (f"lfs.{lfs}.standalonetransferagent", "pepfleet"),
+                           (f"lfs.{lfs}.locksverify", "false"),
+                           ("lfs.customtransfer.pepfleet.path", "git-lfs-pepfleet"),
+                           ("lfs.customtransfer.pepfleet.concurrent", "false"),
+                           ("lfs.allowincompletepush", "true")):
+            git(worktree, "config", "--worktree", key, value)
         # git pushes to every push URL, and the checkout's or the global config's add to the worktree's.
         others = [value for value in git(worktree, "config", "--get-all", "remote.origin.pushurl").stdout.split()
                   if value != f"pepfleet::{issue}"]
@@ -506,8 +599,15 @@ class Fleet:
             raise FleetError(f"origin has the push URL {', '.join(others)} besides the broker's, and git would push "
                              "there too: remove it with `git config --unset-all remote.origin.pushurl` in the "
                              "checkout, or with --global, then take the task again")
+        # The task's branch may pin a tool the checkout's main does not.
+        why = mise_install(mise, worktree, INSTALL_SECONDS, brew_bins())
+        if why:
+            raise FleetError(f"no toolchain in {worktree}: {why}")
         key = pepfleet.key_file(issue)
-        if not key.exists():
+        if not renewed or not key.exists():
+            # A new claim gets a key pair of its own; a renewed one keeps the pair made for it.
+            for path in (key, key.with_name(key.name + ".pub")):
+                path.unlink(missing_ok=True)
             result = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pep-fleet #{issue}", "-f",
                           str(key)], timeout=60)
             if result.returncode:
@@ -515,16 +615,18 @@ class Fleet:
         claimed_at = usage.claimed(issue, claimed, str(worktree))
         pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
                               "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
+                              "session": session, "base_branch": base,
                               "taken_at": pepfleet.stamp(time.time()), "holder": claimed.get("holder"),
                               "claimed_at": claimed_at})
         pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
         return "\n".join([
             f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
             f"worktree: {worktree} on {branch}, from {start}",
+            "toolchain: mise install done in the worktree",
             f"pushes: `git push origin {branch}` goes through the broker; `--force-with-lease` forces",
             f"SSH key: {key}",
             "",
-            f"Start Claude Code in {worktree} and say: Run task #{issue} per the `task` skill",
+            f"Start Claude Code in {worktree} and say: {PROMPT.format(issue=issue, session=session)}",
         ])
 
     def _issue(self, issue: int) -> tuple:
@@ -585,7 +687,10 @@ class Fleet:
         answer = {}
         try:
             answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
-            outcome = f"released #{issue}"
+            # The broker's message names the issue and says who goes on with it: a fleet host, or a developer or a
+            # human.
+            message = answer.get("message")
+            outcome = message if isinstance(message, str) and message else f"released #{issue}"
         except BrokerError as error:
             if error.status not in (403, 409):
                 raise FleetError(f"the broker did not release #{issue}: {error}. The local record stays; try "
@@ -607,6 +712,38 @@ class Fleet:
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
+
+
+def mise_cli() -> str | None:
+    return pepfleet.which("mise", brew_bins())
+
+
+def mise_install(mise: str, directory: Path, timeout: float, extra_path: tuple) -> str | None:
+    """`mise install` in directory: None, or why it failed."""
+    result = run([mise, "install"], cwd=str(directory), timeout=timeout, extra_path=extra_path,
+                 extra_env={"MISE_YES": "1"})
+    return mise_failure(result) if result.returncode else None
+
+
+def mise_current(mise: str, checkout: Path, extra_env=None) -> tuple:
+    """({tool: rows} of `mise ls --current --json` in the checkout, None), or (None, why it failed)."""
+    result = run([mise, "ls", "--current", "--json"], cwd=str(checkout), timeout=60, extra_path=brew_bins(),
+                 extra_env=extra_env)
+    listed = pepfleet.json_or_none(result.stdout.encode()) if result.returncode == 0 else None
+    if not isinstance(listed, dict):
+        return None, mise_failure(result) if result.returncode else "mise ls --current --json printed no list"
+    return {tool: [row for row in rows if isinstance(row, dict)]
+            for tool, rows in listed.items() if isinstance(rows, list)}, None
+
+
+def mise_failure(result) -> str:
+    """Why a mise command failed: its first error line, not the version and --verbose lines that follow it."""
+    errors = [line.strip()[len("mise ERROR"):].strip() for line in (result.stderr or "").splitlines()
+              if line.strip().startswith("mise ERROR")]
+    errors = [error for error in errors if error and not error.startswith(("Version:", "Run with --verbose"))]
+    if not errors:
+        return failure(result)
+    return f"mise {' '.join(str(part) for part in result.args[1:3])} exited {result.returncode}: {errors[0]}"
 
 
 def docker_answers(extra_path=()) -> bool:
