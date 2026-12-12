@@ -13,10 +13,12 @@ claim that lapses later is reported up to there. No renewal moves it past a rele
 whose window a release ended is not renewed.
 
 After a Bash call whose `claim.py release` printed claim.py's line that it released #<n>, or found no claim ref of
-n to release, the hook ends the claim's window at the call's end, as the broker did, and the claim's renewals. The
-line names the issue, so the session may work anywhere. A release whose output the session does not get back, sent
-to /dev/null or run in the background, is missed: its window runs to a later fleet_release or the lease's end. The
-end waits for a renewal in flight and for a fleet_take_task writing the claim's record, so the record stays stopped.
+n to release, the hook ends the claim's window, as the broker did, and the claim's renewals. The window ends at the
+time the broker released the claim, which claim.py prints on the line before, but no later than the hook's clock;
+with an older broker, which prints no time, at the hook's clock after the call. The lines name the issue, so the
+session may work anywhere. A release whose output the session does not get back, sent to /dev/null or run in the
+background, is missed: its window runs to a later fleet_release or the lease's end. The end waits for a renewal in
+flight and for a fleet_take_task writing the claim's record, so the record stays stopped.
 
 A refusal (the claim is no longer this person's, or its issue stopped the work) ends the renewals and tells the
 session once. The hook never blocks a tool call: it exits 0 whatever happens.
@@ -42,6 +44,8 @@ RELEASE = re.compile(r"\bclaim\.py\b.*\brelease\b", re.S)
 # claim.py's last line after a release through the broker, which adds who goes on with an open issue, or after a
 # release of no claim ref, which ends the broker's window too.
 RELEASED = re.compile(r"#(\d+): (?:released(?:\. .+)?|there is no claim ref, nothing to release)")
+# claim.py's line before that one, with the time the broker ended the claim's window at, as RFC 3339 in UTC.
+RELEASED_AT = re.compile(r"#(\d+): the lend broker released the claim at (\S+)")
 
 
 def renew(record: dict, now: float):
@@ -85,34 +89,50 @@ def renew(record: dict, now: float):
     return None
 
 
-def released(event: dict) -> set:
-    """The issues whose claims a Bash call's `claim.py release` released, by the line claim.py printed for each."""
+def released(event: dict, now: float) -> dict:
+    """The issues whose claims a Bash call's `claim.py release` released, by the line claim.py printed for each, and
+    the time each claim's window ends at: the broker's release time claim.py printed for the issue, else now."""
     given = event.get("tool_input")
     command = given.get("command") if isinstance(given, dict) else None
     if not isinstance(command, str) or not RELEASE.search(command):
-        return set()
+        return {}
     response = event.get("tool_response")
     stdout = response.get("stdout") if isinstance(response, dict) else response
     if not isinstance(stdout, str):
-        return set()
-    matches = (RELEASED.fullmatch(line.strip()) for line in stdout.splitlines())
-    return {int(match[1]) for match in matches if match}
+        return {}
+    lines = [line.strip() for line in stdout.splitlines()]
+    issues = {int(match[1]) for match in map(RELEASED.fullmatch, lines) if match}
+    ends = dict.fromkeys(issues, now)
+    for match in map(RELEASED_AT.fullmatch, lines):
+        issue = int(match[1]) if match else None
+        if issue not in ends:
+            continue
+        try:
+            # The earliest, as a second release in the call ended nothing; no later than now, as the hook runs
+            # after the release and a broker clock ahead of this one must not move the end later.
+            ends[issue] = min(ends[issue], pepfleet.parse_time(match[2]))
+        except ValueError:
+            pass  # an unreadable time leaves the hook's clock
+    return ends
 
 
-def end(issue: int, now: float) -> None:
-    """End the window of the claim on the issue at now, and its renewals: the window its record names, else the
-    issue's latest one this machine knows."""
+def end(issue: int, at: float) -> None:
+    """End the window of the claim on the issue at the time at, and its renewals: the window its record names, else
+    the issue's latest one this machine knows that began by then. A record whose window began after at belongs to a
+    claim taken again on this machine since the release, which the release did not end."""
     with pepfleet.renew_lock(issue):  # a renewal in flight or a take's record written after this would drop stopped
         record = pepfleet.read_claim(issue)
         claimed_at = usage.started_at(record)
+        if claimed_at is not None and pepfleet.parse_time(claimed_at) > at:
+            record = claimed_at = None
         if claimed_at is None:
             begun = [window["claimed_at"] for window in usage.windows()
-                     if window["issue"] == issue and pepfleet.parse_time(window["claimed_at"]) <= now]
+                     if window["issue"] == issue and pepfleet.parse_time(window["claimed_at"]) <= at]
             claimed_at = max(begun, key=pepfleet.parse_time, default=None)
         if claimed_at is not None:
-            usage.keep(issue, claimed_at, now, (record or {}).get("worktree"), ending=True)
+            usage.keep(issue, claimed_at, at, (record or {}).get("worktree"), ending=True)
         if record is not None and not record.get("stopped"):
-            pepfleet.write_claim({**record, "stopped": f"claim.py release released it at {pepfleet.stamp(now)}"})
+            pepfleet.write_claim({**record, "stopped": f"claim.py release released it at {pepfleet.stamp(at)}"})
 
 
 def main(stream) -> None:
@@ -120,8 +140,8 @@ def main(stream) -> None:
     if not isinstance(event, dict) or event.get("hook_event_name", "PostToolUse") != "PostToolUse":
         return
     now = time.time()
-    for issue in released(event):
-        end(issue, now)
+    for issue, at in released(event, now).items():
+        end(issue, at)
     cwd = event.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         return

@@ -9,7 +9,8 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import HOOK, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, stamp, usage
+from tests.support import (HOOK, RELEASE, RELEASED_AT, FakeBroker, FleetCase, load_script, pepfleet, run_hook, stamp,
+                           usage)
 
 
 class HookTest(FleetCase):
@@ -128,6 +129,55 @@ class HookTest(FleetCase):
         self.assertEqual(self.hook().stdout, "")
         self.assertEqual(self.renews(), [])
         self.assertEqual(self.until(), until)
+
+    def test_a_claim_py_release_ends_the_claims_window_at_the_brokers_release_time(self):
+        self.hold_window()
+        self.broker.claims.discard(7)
+        released_at = stamp(time.time() - 600)
+        self.ran(RELEASE, {"stdout": f"{RELEASED_AT.format(n=7, time=released_at)}\n"
+                                     f"{FakeBroker.RELEASED.format(n=7)}\n", "stderr": "", "interrupted": False})
+        self.assertEqual(self.until(), released_at)
+        self.assertEqual(pepfleet.read_claim(7)["stopped"], f"claim.py release released it at {released_at}")
+        self.assertEqual(self.renews(), [])
+
+    def test_a_claim_taken_again_since_the_brokers_release_keeps_its_window_and_its_renewals(self):
+        self.hold_window()
+        self.due(3600)
+        now = int(time.time())
+        released_at, taken_at = stamp(now - 600), stamp(now - 300)
+        # Another session on this machine took #7 again while the releasing Bash call ran on.
+        usage.keep(7, taken_at, now + 4 * 3600, str(self.worktree))
+        pepfleet.write_claim({**pepfleet.read_claim(7), "claimed_at": taken_at})
+        self.ran(RELEASE, {"stdout": f"{RELEASED_AT.format(n=7, time=released_at)}\n"
+                                     f"{FakeBroker.RELEASED.format(n=7)}\n", "stderr": "", "interrupted": False})
+        self.assertEqual(self.until(), released_at)
+        self.assertEqual(self.until(taken_at), stamp(now + 4 * 3600))
+        self.assertNotIn("stopped", pepfleet.read_claim(7))
+        self.due(-1)
+        self.hook()
+        self.assertEqual(len(self.renews()), 1)
+
+    def test_released_ends_each_claim_at_its_brokers_release_time_no_later_than_now_else_at_now(self):
+        hook = load_script(HOOK)
+        now = pepfleet.parse_time("2026-12-12T16:00:00Z")
+        at = RELEASED_AT.format
+        released, no_ref = FakeBroker.RELEASED.format, FakeBroker.NO_REF.format
+        for lines, ends in [
+                ([at(n=7, time="2026-12-12T15:59:00Z"), released(n=7)], {7: now - 60}),
+                ([at(n=7, time="2026-12-12T15:59:00.500000000Z"), no_ref(n=7)], {7: now - 59.5}),
+                ([released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T15:59Z"), released(n=7)], {7: now}),
+                ([at(n=7, time="yesterday"), released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T16:00:30Z"), released(n=7)], {7: now}),
+                ([at(n=8, time="2026-12-12T15:59:00Z"), released(n=7)], {7: now}),
+                ([at(n=7, time="2026-12-12T15:59:00Z")], {}),
+                ([at(n=7, time="2026-12-12T15:58:00Z"), released(n=7), at(n=8, time="2026-12-12T15:59:00Z"),
+                  released(n=8)], {7: now - 120, 8: now - 60}),
+                ([at(n=7, time="2026-12-12T15:58:00Z"), released(n=7), at(n=7, time="2026-12-12T15:59:00Z"),
+                  no_ref(n=7)], {7: now - 120})]:
+            with self.subTest(lines=lines):
+                event = {"tool_input": {"command": RELEASE}, "tool_response": {"stdout": "\n".join(lines) + "\n"}}
+                self.assertEqual(hook.released(event, now), ends)
 
     def test_a_release_is_read_off_the_line_wherever_the_session_works_and_from_a_plain_string(self):
         self.hold_window()

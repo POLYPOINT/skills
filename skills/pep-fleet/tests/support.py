@@ -49,6 +49,8 @@ CLAUDE = "2.1.334"
 CODEX = "0.130.0"
 # The toolchain the seeded main pins in .tool-versions.
 PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "bun": "1.4.0"}
+# claim.py's line before the broker's message on a release, with the broker's release time.
+RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
 # The task skill's `claim.py release` of claim 7, as a session runs it.
 RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
 
