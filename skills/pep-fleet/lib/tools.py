@@ -521,6 +521,7 @@ class Fleet:
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
         held = pepfleet.read_claim(issue) is not None  # taken on this machine before, maybe in a session at work
+        asked = time.time()  # a release noted before it ended no window the broker's answer names
         try:
             claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None},
                                        timeout=CLAIM_SECONDS)
@@ -534,7 +535,7 @@ class Fleet:
         renewed = claimed.get("result") == "renewed" or ("result" not in claimed and held)
         made = {}
         try:
-            return self._prepare(checkout, mise, issue, title, url, claimed, renewed, made), False
+            return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
@@ -555,8 +556,8 @@ class Fleet:
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
-    def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, renewed: bool,
-                 made: dict) -> str:
+    def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, asked: float,
+                 renewed: bool, made: dict) -> str:
         mine = file_at(pepfleet.key_file(issue))  # the key pair as the broker's answer found it
         session = claimed.get("session")
         if not is_uuid(session):
@@ -626,7 +627,7 @@ class Fleet:
         # Under the renew lock the hook's end() and forget_claim take, made if missing so that it holds: a release
         # noted since the broker's answer leaves the claim's record stopped or gone.
         with pepfleet.renew_lock(issue, create=True):
-            claimed_at = usage.claimed(issue, claimed, str(worktree))
+            claimed_at = usage.claimed(issue, claimed, str(worktree), asked)
             released = usage.released(issue, claimed_at)
             if released is None:
                 pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,

@@ -441,6 +441,20 @@ class WindowTest(UsageCase):
         usage.keep(7, self.claimed_at, time.time() + 4 * 3600)  # the broker renewed after the lapse, then released
         self.assertEqual(self.window()["until"], stamp(released))
 
+    def test_a_claim_asked_for_a_second_after_the_release_was_noted_drops_it_and_one_asked_sooner_keeps_it(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released + 0.9, str(self.worktree), ending=True)  # noted as second released
+        lease = stamp(time.time() + 4 * 3600)
+        answer = {"claimed_at": self.claimed_at, "message": f"#7: claimed by claude/donor-dev, lease until {lease}"}
+        usage.claimed(7, answer, str(self.worktree), asked=released + 0.999)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)),
+                         (stamp(released), stamp(released)))
+        usage.claimed(7, answer, str(self.worktree))  # the hook's renewal proves nothing
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+        usage.claimed(7, answer, str(self.worktree), asked=released + 1)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)), (lease, None))
+
     def test_the_lease_end_is_the_one_claim_pys_line_names(self):
         now = 1_000_000.0
         for line, end in [

@@ -20,7 +20,9 @@ A window is due once its until has passed and the broker has neither taken nor r
 report sent again on the same span is the first one unchanged: the broker may have taken it, and Claude Code may
 have deleted transcripts since. A renew after a lapse moves until, and the longer span is summed and reported again.
 The broker renews no window after its release, so a renew answer noted after a release came before it: it moves
-until no later than released, in whichever order the two are noted.
+until no later than released, in whichever order the two are noted. A claim answer naming the window to a request
+sent after the release was noted shows that release ended another window, as when the hook of a `claim.py release`
+runs after a later claim's take: fleet_take_task's keep then drops released and moves until as usual.
 """
 
 from __future__ import annotations
@@ -224,20 +226,22 @@ def lease_end(message, issue: int, now: float) -> float:
     return now + LEASE
 
 
-def claimed(issue: int, answer: dict, worktree: str | None = None) -> str | None:
+def claimed(issue: int, answer: dict, worktree: str | None = None, asked: float | None = None) -> str | None:
     """Keep the window that a claim or renew answer names, until the lease's end its message names; its
-    claimed_at."""
+    claimed_at. asked is when a claim request was sent, as keep takes it."""
     claimed_at = started_at(answer)
     if claimed_at is not None:
-        keep(issue, claimed_at, lease_end(answer.get("message"), issue, time.time()), worktree)
+        keep(issue, claimed_at, lease_end(answer.get("message"), issue, time.time()), worktree, asked=asked)
     return claimed_at
 
 
-def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None, ending: bool = False) -> None:
+def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None, ending: bool = False,
+         asked: float | None = None) -> None:
     """Note a window with its end, and its worktree when given. A window the issue began earlier ended by the time
     this one began, since the broker begins one only after the last one's release or lapse. An ending is a release
     at until: it moves no end it knows later, as the broker's window ends at the lease's end or the release,
-    whichever comes first, and no later keep moves the end past it."""
+    whichever comes first, and no later keep moves the end past it, except one whose claim request went out at
+    asked, after the release was noted: the broker renewed the window, so that release ended another one."""
     begun = parse_time(claimed_at)
 
     def edit(found: list) -> None:
@@ -259,6 +263,8 @@ def keep(issue: int, claimed_at: str, until: float, worktree: str | None = None,
             window["released"] = pepfleet.stamp(release)
             if window["until"]:
                 end = min(end, parse_time(window["until"]))
+        elif release is not None and asked is not None and release + 1 <= asked:
+            window["released"] = None  # released is in whole seconds: a release noted in second s came before s + 1
         elif release is not None:
             end = min(end, release)
         window["until"] = pepfleet.stamp(end)
