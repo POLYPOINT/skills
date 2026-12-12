@@ -13,6 +13,7 @@ import shutil
 import sys
 import time
 import unicodedata
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,6 +36,8 @@ VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
 SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
+PROMPT = "Run task #{issue} with the `task` skill. Your claim session id is {session}."
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -62,8 +65,8 @@ TOOLS = [
                     "SSH key.",
      "inputSchema": _NONE},
     {"name": "fleet_release",
-     "description": "Release a claim: the broker drops it, and its SSH key pair and local record go. The worktree "
-                    "stays.",
+     "description": "Release a claim: the broker drops it and says who goes on with the issue, and its SSH key "
+                    "pair and local record go. The worktree stays.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issue"], "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."}}}},
 ]
@@ -91,22 +94,31 @@ def slug(title: str) -> str:
     return text or "task"
 
 
-def plan_worktree(checkout: Path, issue: int, title: str) -> tuple:
+def plan_worktree(checkout: Path, issue: int, title: str, base: str) -> tuple:
     """(branch, start, worktree) as the fleet's dispatcher plans them: a branch an earlier attempt pushed wins, the
-    one named after the title, else the newest; otherwise the title's branch starts from origin/main."""
+    one named after the title, else the newest; otherwise the title's branch starts from origin/<base>. A branch
+    origin/<base> already contains is merged work, not an earlier attempt."""
     prefix = f"{issue}-"
     own = prefix + slug(title)
     listed = git(checkout, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=3)",
-                 "--no-merged=origin/main", f"refs/remotes/origin/{prefix}*")
+                 f"--no-merged=origin/{base}", f"refs/remotes/origin/{prefix}*")
     pushed = listed.stdout.split()
     if own in pushed:
         branch, start = own, f"origin/{own}"
     elif pushed:
         branch, start = pushed[0], f"origin/{pushed[0]}"
     else:
-        branch, start = own, "origin/main"
+        branch, start = own, f"origin/{base}"
     directory = re.sub(r"[^A-Za-z0-9._-]+", "-", branch[len(prefix):])
     return branch, start, checkout.parent / f"work-{issue}-{directory}"
+
+
+def is_uuid(text) -> bool:
+    try:
+        uuid.UUID(text)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
 
 
 def a(noun) -> str:
@@ -455,16 +467,19 @@ class Fleet:
         except FleetError as error:
             raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
+        # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work. A
+        # broker older than the result field renews one without saying so: a claim this machine held counts as renewed.
+        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and held)
         made = {}
         try:
-            return self._prepare(checkout, issue, title, url, claimed, made), False
+            return self._prepare(checkout, issue, title, url, claimed, renewed, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
-            if held:
-                raise FleetError(f"claimed #{issue} again, then failed: {why}. The claim, its record and its key "
-                                 "stay, as this machine held them before; take it again, or run fleet_release with "
-                                 f"issue {issue}.{left}") from None
+            if renewed:
+                raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as it was "
+                                 "yours before; take it again, or run fleet_release with issue "
+                                 f"{issue}.{left}") from None
             try:
                 pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
                 released = "released the claim again"
@@ -474,12 +489,23 @@ class Fleet:
             self.store.forget(issue)
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
-    def _prepare(self, checkout: Path, issue: int, title, url, claimed: dict, made: dict) -> str:
+    def _prepare(self, checkout: Path, issue: int, title, url, claimed: dict, renewed: bool, made: dict) -> str:
+        session = claimed.get("session")
+        if not is_uuid(session):
+            raise FleetError("the broker's claim answer names no claim session, so the task skill could not take the "
+                             "claim: the broker is older than this plugin; ask a fleet operator to update it")
+        base = claimed.get("base_branch", "main")  # a broker older than the base branch field
+        if not isinstance(base, str) or not base or \
+                git(checkout, "check-ref-format", f"refs/heads/{base}", check=False).returncode:
+            raise FleetError(f"the broker's claim answer names no base branch git takes: {base!r}")
         if not isinstance(title, str) or not title:
             title, url = self._issue(issue)
         git(checkout, "fetch", "--prune", "--quiet", "origin")
         self._fast_forward(checkout)
-        branch, start, worktree = plan_worktree(checkout, issue, title)
+        if git(checkout, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}",
+               check=False).returncode:
+            raise FleetError(f"origin has no branch {base}, the issue's base branch")
+        branch, start, worktree = plan_worktree(checkout, issue, title, base)
         if worktree.exists():
             if branch_of(worktree) != branch:
                 raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
@@ -503,13 +529,17 @@ class Fleet:
                              "there too: remove it with `git config --unset-all remote.origin.pushurl` in the "
                              "checkout, or with --global, then take the task again")
         key = pepfleet.key_file(issue)
-        if not key.exists():
+        if not renewed or not key.exists():
+            # A new claim gets a key pair of its own; a renewed one keeps the pair made for it.
+            for path in (key, key.with_name(key.name + ".pub")):
+                path.unlink(missing_ok=True)
             result = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"pep-fleet #{issue}", "-f",
                           str(key)], timeout=60)
             if result.returncode:
                 raise FleetError(f"no SSH key: {failure(result)}")
         pepfleet.write_claim({"issue": issue, "title": title, "url": url, "branch": branch,
                               "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
+                              "session": session, "base_branch": base,
                               "taken_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                               "holder": claimed.get("holder")})
         pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
@@ -519,7 +549,7 @@ class Fleet:
             f"pushes: `git push origin {branch}` goes through the broker; `--force-with-lease` forces",
             f"SSH key: {key}",
             "",
-            f"Start Claude Code in {worktree} and say: Run task #{issue} per the `task` skill",
+            f"Start Claude Code in {worktree} and say: {PROMPT.format(issue=issue, session=session)}",
         ])
 
     def _issue(self, issue: int) -> tuple:
@@ -573,8 +603,11 @@ class Fleet:
     def release(self, issue: int) -> tuple:
         record = pepfleet.read_claim(issue)
         try:
-            pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
-            outcome = f"released #{issue}"
+            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
+            # The broker's message names the issue and says who goes on with it: a fleet host, or a developer or a
+            # human.
+            message = answer.get("message")
+            outcome = message if isinstance(message, str) and message else f"released #{issue}"
         except BrokerError as error:
             if error.status not in (403, 409):
                 raise FleetError(f"the broker did not release #{issue}: {error}. The local record stays; try "

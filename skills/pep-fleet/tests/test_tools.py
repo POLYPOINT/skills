@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LOGIN, FleetCase, pepfleet, server, tools
+from tests.support import LOGIN, FleetCase, pepfleet, server, session_of, tools
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
@@ -131,12 +131,132 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
         self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 "))
         record = pepfleet.read_claim(7)
-        self.assertEqual({k: record[k] for k in ("issue", "branch", "worktree", "key", "holder")},
+        self.assertEqual({k: record[k] for k in ("issue", "branch", "worktree", "key", "holder", "session",
+                                                 "base_branch")},
                          {"issue": 7, "branch": branch, "worktree": str(worktree), "key": str(key),
-                          "holder": "claude/donor-dev"})
+                          "holder": "claude/donor-dev", "session": session_of(7), "base_branch": "main"})
         self.assertGreater(pepfleet.renew_file(7).stat().st_mtime, time.time() + pepfleet.RENEW_EVERY - 60)
         self.assertIn(f"worktree: {worktree} on {branch}, from origin/main", text)
-        self.assertTrue(text.endswith("Run task #7 per the `task` skill"))
+
+    def test_the_prompt_is_the_dispatchers_with_the_claims_session(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {worktree} and say: Run task #7 with the "
+                                                f"`task` skill. Your claim session id is {session_of(7)}.")
+
+    def base_branch(self, name):
+        """A branch name on GitHub, one commit on top of main, as the base branch of #7; its sha."""
+        self.broker.bases[7] = name
+        return self.box.github_branch(name, {"base.txt": f"{name}\n"})
+
+    def test_the_worktree_starts_from_the_issues_base_branch(self):
+        base = self.base_branch("feature/planblatt")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), base)
+        self.assertIn("from origin/feature/planblatt", text)
+        self.assertEqual(pepfleet.read_claim(7)["base_branch"], "feature/planblatt")
+
+    def test_a_checkout_cloned_over_ssh_takes_from_its_origin_and_keeps_its_credentials(self):
+        ssh = "git@github.com:acme/vinculum.git"
+        self.box.git("remote", "set-url", "origin", ssh, cwd=self.box.checkout)
+        # git reaches the fake GitHub for the SSH URL, as the developer's key reaches github.com.
+        self.box.git("config", f"url.file://{self.box.github}.insteadOf", ssh, cwd=self.box.checkout)
+        base = self.base_branch("feature/planblatt")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), base)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.pushurl", cwd=worktree), "pepfleet::7")
+        self.assertTrue(text.endswith(f"Your claim session id is {session_of(7)}."), text)
+        self.assertEqual(self.box.git("config", "--get", "remote.origin.url", cwd=self.box.checkout), ssh)
+        with self.assertRaises(AssertionError):
+            self.box.git("config", "--get-regexp", r"^credential\.|^lfs\.", cwd=self.box.checkout)
+
+    def test_a_branch_the_base_branch_holds_is_merged_work_not_an_earlier_attempt(self):
+        merged = self.box.github_branch("7-merged-attempt", {"work.txt": "merged\n"})
+        self.broker.bases[7] = "feature/planblatt"
+        self.box.git("-C", str(self.box.github), "branch", "feature/planblatt", merged)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("symbolic-ref", "--short", "HEAD", cwd=worktree),
+                         "7-pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), merged)
+        self.assertIn("from origin/feature/planblatt", text)
+
+    def test_a_base_branch_origin_lacks_fails_the_take_and_releases_the_claim(self):
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("claimed #7, then failed: origin has no branch feature/gone, the issue's base branch", text)
+        self.assertIn("released the claim again", text)
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_broker_without_a_session_is_too_old_and_the_claim_is_released(self):
+        self.broker.omit = {"session", "base_branch", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("names no claim session", text)
+        self.assertIn("the broker is older than this plugin", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_broker_without_a_result_keeps_a_claim_this_machine_held(self):
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.omit = {"session", "base_branch", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed", text)
+        self.assertIn("the broker is older than this plugin", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).exists())
+
+    def test_a_broker_without_a_base_branch_starts_from_main(self):
+        self.broker.omit = {"base_branch"}
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertIn("from origin/main", text)
+        self.assertEqual(pepfleet.read_claim(7)["base_branch"], "main")
+
+    def test_a_new_claim_gets_a_fresh_key_pair_in_place_of_a_leftover_one(self):
+        key = pepfleet.key_file(7)
+        key.write_text("left over\n")
+        key.with_name("7.pub").write_text("ssh-ed25519 left over\n")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertNotEqual(key.read_text(), "left over\n")
+        self.assertTrue(key.with_name("7.pub").read_text().startswith("ssh-ed25519 AAAA"))
+
+    def test_a_renewed_claim_keeps_its_key_pair(self):
+        self.assertFalse(self.take(issue=7)[1])
+        key = pepfleet.key_file(7)
+        pair = key.read_text(), key.with_name("7.pub").read_text()
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual((key.read_text(), key.with_name("7.pub").read_text()), pair)
+
+    def test_a_renewed_claim_without_a_key_on_this_machine_gets_one(self):
+        self.broker.claims.add(7)  # the claim a session on another machine took
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertTrue(pepfleet.key_file(7).with_name("7.pub").read_text().startswith("ssh-ed25519 "))
+
+    def test_a_failure_after_renewing_a_claim_keeps_it_though_this_machine_has_no_record(self):
+        self.broker.claims.add(7)
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed: origin has no branch feature/gone", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
 
     def test_no_argument_takes_the_next_task_with_the_machines_capabilities(self):
         text, failed = self.take()
@@ -262,6 +382,7 @@ class StatusReleaseTest(FleetCase):
         self.assertFalse(pepfleet.key_file(7).exists())
         self.assertFalse(Path(str(pepfleet.key_file(7)) + ".pub").exists())
         self.assertTrue(Path(self.record["worktree"]).is_dir())
+        self.assertEqual(self.lines(text)[0], self.broker.RELEASED.format(n=7))
         self.assertIn(f"the worktree {self.record['worktree']} stays", text)
         self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
 
@@ -276,7 +397,7 @@ class StatusReleaseTest(FleetCase):
         self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
         self.assertTrue(failed)
-        self.assertIn("claimed #7 again, then failed", text)
+        self.assertIn("renewed your claim on #7, then failed", text)
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
         self.assertIsNotNone(pepfleet.read_claim(7))
