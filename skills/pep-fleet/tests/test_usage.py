@@ -1,9 +1,10 @@
 """The usage report of a claim: summed from fixture transcripts, sent at fleet_release, and sent at the MCP server's
-next start for a claim that lapsed or a report that failed."""
+next start for a claim that lapsed, that only `claim.py release` released, or whose report failed."""
 
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -18,7 +19,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tests.support import LIB, LOGIN, FleetCase, ServerProcess, pepfleet, stamp, usage
+from tests.support import HOOK, LIB, LOGIN, FakeBroker, FleetCase, ServerProcess, load_script, pepfleet, stamp, usage
 
 OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
 USAGE = "/v1/donor/claims/7/usage"
@@ -362,6 +363,59 @@ class ReleaseTest(UsageCase):
         text, _ = self.fleet.call("fleet_release", {"issue": 7})
         self.assertIn("the broker holds no claim of yours on #7", text)
         self.assertEqual(self.sent()[0]["claimed_at"], self.claimed_at)
+
+
+class ClaimPyReleaseTest(UsageCase):
+    """Claim 7 taken three hours ago with its lease to an hour from now, and released by the task skill's `claim.py
+    release` an hour ago: a message an hour into the claim counts, one half an hour after the release does not."""
+
+    def setUp(self):
+        super().setUp()
+        self.claimed = int(time.time()) - 3 * 3600
+        self.claimed_at = stamp(self.claimed)
+        self.broker.claimed_at = self.claimed_at
+        self.hold_claim()
+        self.session(self.worktree).reply(3600, usage=tokens(1)).reply(2.5 * 3600, usage=tokens(100)).save()
+        self.released = self.claimed + 2 * 3600
+        self.claim_py_release(self.released)
+        self.counted = {"claimed_at": self.claimed_at, "sessions": 1, "first_message_at": stamp(self.claimed + 3600),
+                        "last_message_at": stamp(self.claimed + 3600),
+                        "models": {OPUS: {"input": 1, "output": 0, "cache_read": 0, "cache_write_5m": 0,
+                                          "cache_write_1h": 0}}}
+
+    def claim_py_release(self, at: float) -> None:
+        """The broker's release for claim.py, which leaves no claim ref, and the hook after the Bash call at at."""
+        self.broker.claims.discard(7)
+        self.broker.no_ref.add(7)
+        hook = load_script(HOOK)
+        event = {"hook_event_name": "PostToolUse", "session_id": "s", "cwd": str(self.worktree), "tool_name": "Bash",
+                 "tool_input": {"command": "python3 _fleet/github/claim.py release 7 --session s"},
+                 "tool_response": {"stdout": FakeBroker.RELEASED.format(n=7) + "\n", "stderr": "",
+                                   "interrupted": False}}
+        with mock.patch.object(hook, "time", mock.Mock(**{"time.return_value": at})):
+            hook.main(io.StringIO(json.dumps(event)))
+
+    def test_a_fleet_release_after_it_reports_up_to_that_release(self):
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn("#7: there is no claim ref, nothing to release", text)
+        self.assertEqual(self.sent(), [self.counted])
+        self.assertEqual(self.window()["until"], stamp(self.released))
+
+    def test_a_fleet_release_the_broker_refuses_after_it_reports_up_to_that_release(self):
+        self.broker.refuse[("DELETE", "/v1/donor/claims/7")] = (409, "#7 has no claim ref, so the claim is gone")
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertIn("the broker holds no claim of yours on #7", text)
+        self.assertEqual(self.sent(), [self.counted])
+        self.assertEqual(self.window()["until"], stamp(self.released))
+
+    def test_without_a_fleet_release_the_next_start_reports_up_to_that_release(self):
+        self.assertEqual(self.window()["until"], stamp(self.released))
+        self.assertEqual(usage.report_ended(), [f"#7 from {self.claimed_at}: reported 1 session from "
+                                                f"{stamp(self.claimed + 3600)} to {stamp(self.claimed + 3600)} on "
+                                                f"{OPUS}"])
+        self.assertEqual(self.sent(), [self.counted])
 
 
 class WindowTest(UsageCase):

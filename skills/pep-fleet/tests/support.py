@@ -293,6 +293,7 @@ class FakeBroker:
     connection; drop_push closes a push's connection without an answer."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
+    NO_REF = "#{n}: there is no claim ref, nothing to release"
 
     def __init__(self, box: Sandbox):
         self.box = box
@@ -312,6 +313,7 @@ class FakeBroker:
         self.claimed_at = None
         self.keeps_windows = True
         self.lease = None  # the lease's end claim.py's line names; four hours from now when None
+        self.no_ref = set()  # issues whose claim ref a release deleted: claim.py finds nothing to release again
         self.reports = []  # (issue, body) of each usage report taken
         self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
@@ -420,6 +422,10 @@ class FakeBroker:
                 answer = {**self.claim_answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}"), **fields,
                           "result": result}
                 return 201, {key: value for key, value in answer.items() if key not in self.omit}
+            if method == "DELETE" and n in self.no_ref:
+                # The broker ends no window a release ended before, and names none.
+                return 200, {"issue": n, "holder": "claude/donor-dev", "message": self.NO_REF.format(n=n),
+                             "claimed_at": None}
             if n not in self.claims:
                 return 403, {"error": f"#{n} is not your claim"}
             if method == "DELETE":
