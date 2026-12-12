@@ -4,7 +4,6 @@ next start for a claim that lapsed, that only `claim.py release` released, or wh
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
 import re
@@ -19,7 +18,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tests.support import HOOK, LIB, LOGIN, FakeBroker, FleetCase, ServerProcess, load_script, pepfleet, stamp, usage
+from tests.support import HOOK, LIB, LOGIN, FleetCase, ServerProcess, load_script, pepfleet, stamp, usage
 
 OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
 USAGE = "/v1/donor/claims/7/usage"
@@ -384,16 +383,10 @@ class ClaimPyReleaseTest(UsageCase):
                                           "cache_write_1h": 0}}}
 
     def claim_py_release(self, at: float) -> None:
-        """The broker's release for claim.py, which leaves no claim ref, and the hook after the Bash call at at."""
+        """The broker's release for claim.py, which leaves no claim ref, and the hook's end of the claim at at."""
         self.broker.claims.discard(7)
         self.broker.no_ref.add(7)
-        hook = load_script(HOOK)
-        event = {"hook_event_name": "PostToolUse", "session_id": "s", "cwd": str(self.worktree), "tool_name": "Bash",
-                 "tool_input": {"command": "python3 _fleet/github/claim.py release 7 --session s"},
-                 "tool_response": {"stdout": FakeBroker.RELEASED.format(n=7) + "\n", "stderr": "",
-                                   "interrupted": False}}
-        with mock.patch.object(hook, "time", mock.Mock(**{"time.return_value": at})):
-            hook.main(io.StringIO(json.dumps(event)))
+        load_script(HOOK).end(7, at)
 
     def test_a_fleet_release_after_it_reports_up_to_that_release(self):
         text, failed = self.fleet.call("fleet_release", {"issue": 7})

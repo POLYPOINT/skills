@@ -79,22 +79,18 @@ def renew(record: dict, now: float):
     return None
 
 
-def released(event: dict) -> list:
+def released(event: dict) -> set:
     """The issues whose claims a Bash call's `claim.py release` released, by the line claim.py printed for each."""
     given = event.get("tool_input")
     command = given.get("command") if isinstance(given, dict) else None
     if not isinstance(command, str) or not RELEASE.search(command):
-        return []
+        return set()
     response = event.get("tool_response")
     stdout = response.get("stdout") if isinstance(response, dict) else response
     if not isinstance(stdout, str):
-        return []
-    issues = []
-    for line in stdout.splitlines():
-        match = RELEASED.fullmatch(line.strip())
-        if match and int(match[1]) not in issues:
-            issues.append(int(match[1]))
-    return issues
+        return set()
+    matches = (RELEASED.fullmatch(line.strip()) for line in stdout.splitlines())
+    return {int(match[1]) for match in matches if match}
 
 
 def end(issue: int, now: float) -> None:
