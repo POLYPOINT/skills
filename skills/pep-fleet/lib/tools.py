@@ -36,8 +36,7 @@ VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
 SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-# The fleet dispatcher's prompt (_fleet/dispatch/dispatcher.py in the checkout): with the claim's session, the task
-# skill takes the broker's claim as its own.
+# The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
 PROMPT = "Run task #{issue} with the `task` skill. Your claim session id is {session}."
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
