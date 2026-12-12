@@ -65,7 +65,8 @@ def append(path: str, lines: list) -> None:
         held = ""
     new = [line for line in lines if line not in held.splitlines()]
     if new:
-        with open(path, "a") as stream:
+        # Created for its owner alone: mise env passes on what a config's [env] loads, a token among them.
+        with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as stream:
             stream.write(("\n" if held and not held.endswith("\n") else "") + "".join(f"{line}\n" for line in new))
 
 

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import unittest
@@ -86,6 +87,10 @@ class ToolchainHookTest(FleetCase):
         self.start(self.box.root / "repos")
         self.assertFalse(self.env_file.exists())
         self.assertEqual(self.mise_calls(), [])
+
+    def test_the_env_file_it_creates_only_its_owner_reads(self):
+        self.start(self.worktree)
+        self.assertEqual(stat.S_IMODE(self.env_file.stat().st_mode), 0o600)
 
     def test_a_second_start_adds_no_line_twice_and_keeps_the_lines_before(self):
         self.env_file.write_text("export OTHER=1")
