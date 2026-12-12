@@ -213,6 +213,21 @@ class RemoteHelperTest(FleetCase):
         self.assertEqual((self.broker.pushes[0]["content_type"], self.broker.pushes[0]["lfs"]),
                          ("application/octet-stream", None))
 
+    def test_a_branch_at_mains_tip_sends_none_of_the_objects_its_pointers_name(self):
+        seed = self.box.root / "seed"
+        oid, text = self.pointer(SHOT)
+        (seed / "shot.png").write_text(text)
+        self.box.git("add", "shot.png", cwd=seed)
+        self.box.git("commit", "-q", "-m", "a screenshot on main", cwd=seed)
+        self.box.git("-C", str(self.box.github), "fetch", "-q", str(seed), "refs/heads/main:refs/heads/main")
+        self.box.git("fetch", "-q", "origin", cwd=self.worktree)
+        self.box.git("reset", "-q", "--hard", "origin/main", cwd=self.worktree)
+        result = self.push("origin", self.branch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        push = self.broker.pushes[0]
+        self.assertEqual((push["content_type"], push["lfs"]), ("application/octet-stream", None))
+        self.assertEqual(push["prerequisites"], [self.main])
+
     def real_lfs(self):
         os.symlink(os.path.realpath(GIT_LFS), self.box.root / "real" / "git-lfs")
         os.symlink("/bin/sh", self.box.root / "real" / "sh")  # git-lfs starts a custom transfer agent through sh

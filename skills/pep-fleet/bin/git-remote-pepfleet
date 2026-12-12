@@ -107,9 +107,10 @@ class Helper:
         if self.dry_run:
             return
         remote = self.remote if self.remote is not None else self.list_remote()
-        exclude = self._exclusions(target, sha, remote)
+        exclude, held = self._exclusions(target, sha, remote)
         body, content_type = self._bundle(target, exclude), "application/octet-stream"
-        objects = lfs_objects(sha, exclude)
+        # GitHub holds the objects of a tip it has; sending those of main's tip could pass the broker's LFS limit.
+        objects = [] if held else lfs_objects(sha, exclude)
         if objects:
             body, content_type = multipart(body, objects)
         answer = pepfleet.request("POST", "/v1/donor/push", {"issue": self.issue, "lease": lease}, body=body,
@@ -121,8 +122,9 @@ class Helper:
               file=sys.stderr, flush=True)
 
     @staticmethod
-    def _exclusions(ref: str, sha: str, remote: dict) -> list:
-        """The commits the bundle and its LFS objects leave out: what GitHub has of the branch and of main."""
+    def _exclusions(ref: str, sha: str, remote: dict) -> tuple:
+        """The commits the bundle and its LFS objects leave out, what GitHub has of the branch and of main, and
+        whether GitHub has the tip itself."""
         exclude = []
         for candidate in (remote.get(ref), remote.get("refs/heads/main"),
                           git("rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()):
@@ -132,8 +134,8 @@ class Helper:
         if sha in exclude:
             # GitHub has the tip already, as for a new branch at main's tip: the commit itself goes. Leaving the
             # tip out instead would bundle the whole history, which the broker refuses.
-            exclude = git("rev-parse", f"{sha}^@").stdout.split()
-        return exclude
+            return git("rev-parse", f"{sha}^@").stdout.split(), True
+        return exclude, False
 
     @staticmethod
     def _bundle(ref: str, exclude: list) -> bytes:
