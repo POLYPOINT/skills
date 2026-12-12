@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import HOOK, FakeBroker, FleetCase, load_script, pepfleet, stamp, usage
+from tests.support import HOOK, RELEASED_AT, FakeBroker, FleetCase, load_script, pepfleet, stamp, usage
 
 RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
 
@@ -139,7 +139,7 @@ class HookTest(FleetCase):
         self.hold_window()
         self.broker.claims.discard(7)
         released_at = stamp(time.time() - 600)
-        self.ran(RELEASE, {"stdout": f"#7: the lend broker released the claim at {released_at}\n"
+        self.ran(RELEASE, {"stdout": f"{RELEASED_AT.format(n=7, time=released_at)}\n"
                                      f"{FakeBroker.RELEASED.format(n=7)}\n", "stderr": "", "interrupted": False})
         self.assertEqual(self.until(), released_at)
         self.assertEqual(pepfleet.read_claim(7)["stopped"], f"claim.py release released it at {released_at}")
@@ -148,7 +148,7 @@ class HookTest(FleetCase):
     def test_released_ends_each_claim_at_its_brokers_release_time_no_later_than_now_else_at_now(self):
         hook = load_script(HOOK)
         now = pepfleet.parse_time("2026-12-12T16:00:00Z")
-        at = "#{n}: the lend broker released the claim at {time}".format
+        at = RELEASED_AT.format
         released, no_ref = FakeBroker.RELEASED.format, FakeBroker.NO_REF.format
         for lines, ends in [
                 ([at(n=7, time="2026-12-12T15:59:00Z"), released(n=7)], {7: now - 60}),

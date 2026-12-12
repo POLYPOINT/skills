@@ -19,8 +19,8 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tests.support import (HOOK, LIB, LOGIN, FakeBroker, FleetCase, ServerProcess, load_script, pepfleet, stamp,
-                           usage)
+from tests.support import (HOOK, LIB, LOGIN, RELEASED_AT, FakeBroker, FleetCase, ServerProcess, load_script,
+                           pepfleet, stamp, usage)
 
 OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
 USAGE = "/v1/donor/claims/7/usage"
@@ -391,7 +391,7 @@ class ClaimPyReleaseTest(UsageCase):
         self.broker.no_ref.add(7)
         lines = [FakeBroker.RELEASED.format(n=7)]
         if released_at is not None:
-            lines.insert(0, f"#7: the lend broker released the claim at {released_at}")
+            lines.insert(0, RELEASED_AT.format(n=7, time=released_at))
         event = {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash",
                  "tool_input": {"command": "python3 _fleet/github/claim.py release 7 --session s"},
                  "tool_response": {"stdout": "".join(f"{line}\n" for line in lines), "stderr": ""}}
