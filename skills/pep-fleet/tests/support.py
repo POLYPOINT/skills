@@ -124,10 +124,11 @@ elif name == "mise":
                                  "source": {"type": "mise.toml",
                                             "path": os.path.join(os.environ["HOME"], ".config", "mise", "config.toml")},
                                  "installed": True, "active": True}]
-        for tool in list(rows):
-            key = "MISE_" + tool.upper() + "_VERSION"
-            if key in os.environ:  # as in mise, the variable replaces the config file's request
-                version = os.environ[key]
+        # As in mise, MISE_<TOOL>_VERSION replaces a config file's request or adds the tool, an alias naming it too.
+        for key, version in sorted(os.environ.items()):
+            if key.startswith("MISE_") and key.endswith("_VERSION"):
+                tool = key[len("MISE_"):-len("_VERSION")].lower()
+                tool = {"nodejs": "node"}.get(tool, tool)
                 rows[tool] = [{"version": version, "requested_version": version, "install_path": home(tool, version),
                                "source": {"type": "environment", "key": key, "value": version},
                                "installed": has(tool, version), "active": has(tool, version)}]

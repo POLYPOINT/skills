@@ -399,31 +399,38 @@ class Fleet:
     def _toolchain(checkout: Path) -> tuple:
         """The tools the checkout pins for mise, each installed and active at its pin. The pins are the rows of
         `mise ls --current` that a config file in the checkout's root requests, found by path rather than by a scope
-        flag: older mise lacks --no-global, and mise 2027.7 removes its old name --local."""
+        flag: older mise lacks --no-global, and mise 2027.7 removes its old name --local. A MISE_<TOOL>_VERSION
+        variable replaces a config file's request, so the pins come from a listing without those variables, and a
+        pin one of them replaces fails. mise, not this check, maps a variable to its tool: MISE_NODEJS_VERSION sets
+        node."""
         mise = mise_cli()
         if mise is None:
             return False, "mise is not installed: run fleet_setup"
         if not (checkout / ".git").exists():
             return False, f"no checkout at {checkout}: run fleet_setup"
-        result = run([mise, "ls", "--current", "--json"], cwd=str(checkout), timeout=60, extra_path=brew_bins())
-        listed = pepfleet.json_or_none(result.stdout.encode()) if result.returncode == 0 else None
-        if not isinstance(listed, dict):
-            return False, mise_failure(result) if result.returncode else "mise ls --current --json printed no list"
+        current, why = mise_current(mise, checkout)
+        if why:
+            return False, why
+        variables = {name: None for name in os.environ if name.startswith("MISE_") and name.endswith("_VERSION")}
+        requested, why = mise_current(mise, checkout, variables) if variables else (current, None)
+        if why:
+            return False, why
         root = os.path.realpath(checkout)
+
+        def of_checkout(row: dict) -> bool:
+            path = (row.get("source") or {}).get("path")
+            return isinstance(path, str) and os.path.dirname(os.path.realpath(path)) == root
+
         pinned, problems = [], []
-        for tool, rows in listed.items():
-            for row in rows if isinstance(rows, list) else []:
-                source = (row.get("source") or {}) if isinstance(row, dict) else {}
-                if source.get("type") == "environment":
-                    # MISE_<TOOL>_VERSION replaces the request of a config file, the checkout's pin among them.
-                    problems.append(f"{tool} {row.get('version')} set by {source.get('key')}, which overrides the "
-                                    "checkout's pin: unset it")
-                    continue
-                path = source.get("path")
-                if not isinstance(path, str) or os.path.dirname(os.path.realpath(path)) != root:
-                    continue
+        for tool, rows in requested.items():
+            if not any(of_checkout(row) for row in rows):
+                continue
+            for row in current.get(tool, []):
                 pin = f"{tool} {row.get('version')}"
-                if not row.get("installed"):
+                if not of_checkout(row):
+                    problems.append(f"{pin} set by {(row.get('source') or {}).get('key')}, which overrides the "
+                                    "checkout's pin: unset it")
+                elif not row.get("installed"):
                     problems.append(f"{pin} not installed: run fleet_setup")
                 elif not row.get("active"):
                     problems.append(f"{pin} installed but not active in {checkout}")
@@ -661,6 +668,17 @@ def mise_install(mise: str, directory: Path, timeout: float, extra_path: tuple) 
     result = run([mise, "install"], cwd=str(directory), timeout=timeout, extra_path=extra_path,
                  extra_env={"MISE_YES": "1"})
     return mise_failure(result) if result.returncode else None
+
+
+def mise_current(mise: str, checkout: Path, extra_env=None) -> tuple:
+    """({tool: rows} of `mise ls --current --json` in the checkout, None), or (None, why it failed)."""
+    result = run([mise, "ls", "--current", "--json"], cwd=str(checkout), timeout=60, extra_path=brew_bins(),
+                 extra_env=extra_env)
+    listed = pepfleet.json_or_none(result.stdout.encode()) if result.returncode == 0 else None
+    if not isinstance(listed, dict):
+        return None, mise_failure(result) if result.returncode else "mise ls --current --json printed no list"
+    return {tool: [row for row in rows if isinstance(row, dict)]
+            for tool, rows in listed.items() if isinstance(rows, list)}, None
 
 
 def mise_failure(result) -> str:

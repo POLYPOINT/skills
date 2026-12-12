@@ -105,6 +105,21 @@ class HealthTest(FleetCase):
         self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: node 26.8.0 set by MISE_NODE_VERSION, which "
                                                    "overrides the checkout's pin: unset it")
 
+    def test_a_variable_under_an_alias_of_a_pinned_tool_fails(self):
+        self.box.mise_installed("node", "26.8.0")
+        with mock.patch.dict(os.environ, {"MISE_NODEJS_VERSION": "26.8.0"}):
+            checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL toolchain"], "FAIL toolchain: node 26.8.0 set by MISE_NODEJS_VERSION, which "
+                                                   "overrides the checkout's pin: unset it")
+
+    def test_a_tool_a_variable_sets_that_the_checkout_does_not_pin_passes(self):
+        with mock.patch.dict(os.environ, {"MISE_PYTHON_VERSION": "3.13.1"}):
+            checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS toolchain"], "PASS toolchain: bun 1.4.0, java temurin-25.0.4.1+1.0.LTS, "
+                                                   "mvnd 1.0.6, node 26.8.1 as the checkout pins")
+
     def test_a_pinned_tool_mise_does_not_activate_fails(self):
         (self.box.root / "mise-inactive").write_text("mvnd\n")
         checks, _, _ = self.health()
