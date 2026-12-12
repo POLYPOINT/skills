@@ -1,0 +1,66 @@
+{
+  "_comment": "Example of the pending queue for marking cases automated in the test-management tool. One entry per case. Built by the orchestrator (or an offline agent) from STATUS files and run folders; applied only from the main session, in one sitting, each write logged old -> new and read back. Copy to drafts/automated-pending-<date>.json and replace the entries.",
+  "built": "<date time from the clock>",
+  "published_commit": "<commit of the harness that is published>",
+  "rule": "ok_for_automated = latest run passed every test AND cleanup clean AND test file, helpers and case text unchanged since run_start AND code published. A case red for a confirmed, audited product bug may be queued with kind 'product'. A case red for the environment is never queued.",
+  "entries": [
+    {
+      "kind": "green",
+      "case_id": "<id>",
+      "case_key": "<key>",
+      "batch": "<batch>",
+      "run": "<run name>",
+      "run_start": "<date time>",
+      "cleanup": "clean",
+      "ok_for_automated": true,
+      "reason": "",
+      "evidence": "<run name> (<path to the summary file>)"
+    },
+    {
+      "kind": "green",
+      "case_id": "<id>",
+      "case_key": "<key>",
+      "batch": "<batch>",
+      "run": "<run name>",
+      "run_start": "<date time>",
+      "cleanup": "clean",
+      "ok_for_automated": false,
+      "reason": "re-run needed: <helper file> changed <date time> after the green run (<run_start>)",
+      "evidence": "<run name>"
+    },
+    {
+      "kind": "green",
+      "case_id": "<id>",
+      "case_key": "<key>",
+      "batch": "<batch>",
+      "run": "<run name>",
+      "run_start": "<date time>",
+      "cleanup": "clean",
+      "ok_for_automated": false,
+      "reason": "phase run only: phase <n> is not green yet (earliest <date rule>)",
+      "evidence": "<run name>"
+    },
+    {
+      "kind": "product",
+      "case_id": "<id>",
+      "case_key": "<key>",
+      "batch": "<batch>",
+      "run": "<run name>",
+      "run_start": "<date time>",
+      "cleanup": "clean",
+      "ok_for_automated": true,
+      "reason": "red for a confirmed product bug: <file:line>; audited <date>; ticket or draft <reference>",
+      "evidence": "<run name>: Given and When pass, Then fails as the case predicts"
+    }
+  ],
+  "held_reasons": [
+    "cleanup failed",
+    "a shared helper changed after the green run",
+    "only one phase of a case over several days is green",
+    "someone else's green, not yet confirmed by our own run",
+    "a case-text change is pending",
+    "lucky green on a product race",
+    "parked feature"
+  ],
+  "write_log_line": "<case id> automation <old value> -> <new value> (read back <value>) <date time>"
+}

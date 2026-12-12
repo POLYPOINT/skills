@@ -33,6 +33,7 @@ Skills can:
 | **dev-ticket**                   | End-to-end Jira ticket workflow — fetches the ticket, deep analysis with approval checkpoint, reproduces the bug, implements in an isolated git worktree, verifies live with the user, grouped commits + push, PR creation, then hands off to `babysit-pr`. Learns each project's context once and remembers it.                                                                    | `/dev-ticket ABC-1234` or `/dev-ticket setup` |
 | **cloud-release**                | Plans, runs and reviews cloud production release nights (PCRs) with the `pcr-companion` release board — scope from the release page and the branch diff, a plan with deploy groups (preview or maintenance, existing or new release), downtime estimate, next-step guidance and diagnosis on the night, retro that brings the plan's changed and new steps back into the catalogue. | `/cloud-release plan PCR-2643`                |
 | **pep-fleet**                    | MCP server for taking PEP fleet tasks on your own Mac: sets the machine up, checks its health, claims a task through the fleet's broker and makes its worktree. Its tools are `fleet_setup`, `fleet_health`, `fleet_take_task`, `fleet_status` and `fleet_release`; no slash command.                                                                                               | Ask Claude: `run fleet_setup`                 |
+| **e2e-automation**               | Complete playbook for automating a project's end-to-end regression tests from nothing — code analysis to find every testable behaviour, test cases written to the organisation's standard, automation in waves, seeded throw-away environments, CI pipeline, triage and speed-up. Project- and tool-neutral: the toolchain is bound as roles per project and remembered.            | `/e2e-automation` or `/e2e-automation setup`  |
 
 ## Repository Structure
 
@@ -85,6 +86,7 @@ Works the same in the terminal CLI, VS Code extension, and JetBrains plugin.
 /plugin install dev-ticket
 /plugin install cloud-release
 /plugin install pep-fleet
+/plugin install e2e-automation
 ```
 
 **Update to latest version:**
@@ -109,6 +111,7 @@ Once installed, invoke with `/skill-name`:
 /pep-verify on ct-zinc-master
 /dev-ticket ABC-1234
 /cloud-release plan PCR-2643
+/e2e-automation setup
 ```
 
 <details>

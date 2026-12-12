@@ -90,6 +90,12 @@
       "source": "./skills/pep-fleet",
       "description": "Take PEP fleet tasks on your own Mac: an MCP server that sets the machine up, checks its health, claims a task through the fleet's broker and makes its worktree, with git helpers that fetch with a read token and push through the broker, and a gh that uses the claim's token in its worktree",
       "category": "development"
+    },
+    {
+      "name": "e2e-automation",
+      "source": "./skills/e2e-automation",
+      "description": "Complete playbook for building automated end-to-end regression tests for a project from nothing — analyse the code and the existing manual tests to find every testable behaviour, write the cases into the test-management tool to the organisation's standard, automate each case, design seeded throw-away test environments, build and rehearse the CI pipeline, then run, triage, fix and speed up the suite. Project- and tool-neutral: the toolchain is bound as roles per project and remembered (/e2e-automation setup for a guided first run); model lanes keep the analysis and case texts on the strongest model and hand the build to a cheaper one.",
+      "category": "testing"
     }
   ]
 }

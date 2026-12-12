@@ -1,0 +1,37 @@
+[
+  {
+    "id": "EC-01",
+    "status": "active",
+    "batch": "expense-claims",
+    "expectations": ["The claim appears with the status Submitted", "The claim is not in the payment list yet"]
+  },
+  {
+    "id": "EC-02",
+    "status": "active",
+    "batch": "expense-claims",
+    "expectations": ["The form refuses the claim with a rule message", "No new claim is listed"]
+  },
+  {
+    "id": "EC-03",
+    "status": "active",
+    "batch": "expense-claims",
+    "expectations": [
+      "The status becomes Approved",
+      "The claim appears in the payment list with its amount",
+      "The employee is told on her phone"
+    ]
+  },
+  { "id": "EC-04", "status": "merged", "merged_into": "EC-02", "batch": "expense-claims" },
+  {
+    "id": "EC-05",
+    "status": "active",
+    "batch": "expense-claims",
+    "expectations": ["The claims of a month export to a spreadsheet"]
+  },
+  {
+    "id": "PL-01",
+    "status": "active",
+    "batch": "payment-list",
+    "expectations": ["The payment list shows the approved claims with a total per cost centre"]
+  }
+]

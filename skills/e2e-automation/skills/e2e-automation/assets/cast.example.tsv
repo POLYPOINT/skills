@@ -1,0 +1,11 @@
+# Cast manifest (lives in seed-catalogue/). One row per cast identity. The Builder maintains it; the cast generator and the offline cast check read it. Tab-separated. The rows are invented examples.
+# group: one per case, or one per set of cases that must share state      sign_in_name: <prefix>-<group>-<role>      needs: what the generator must add after copying the base person, as kind:value items separated by ";" (a..b = every day from date rule a to date rule b; this range is manifest notation, each end is resolved on its own)
+group	cases	role	base_person	sign_in_name	unit	pool	profile	needs	note
+c101	C-101	employee	base-employee-a	e2e-c101-employee	unit-c101	-	base	free:W+1.mon..W+1.wed	Single case; its own unit
+c101	C-101	manager	base-manager-a	e2e-c101-manager	unit-c101	-	base	rights:unit-c101	Manages only this unit
+c214	C-214	employee	base-employee-b	e2e-c214-employee	unit-c214	pool-c214	base	free:W+1.mon;entry:W+1.tue	Own small pool
+transfer1	C-301,C-302,C-303	requester	base-employee-a	e2e-transfer1-requester	unit-transfer1	-	base	entry:W+1.wed	Shared group: request, approval, check
+transfer1	C-301,C-302,C-303	partner	base-employee-b	e2e-transfer1-partner	unit-transfer1	-	base	entry:W+1.thu	The only other candidate in the unit
+transfer1	C-301,C-302,C-303	approver	base-manager-a	e2e-transfer1-approver	unit-transfer1	-	base	rights:unit-transfer1	Approves only this unit
+c417	C-417	newcomer	base-employee-c	e2e-c417-newcomer	unit-c417	-	base	never-signed-in	Left out of pre-sign-in: the case tests the first sign-in
+c520	C-520	employee	base-employee-a	e2e-c520-employee	unit-c520	-	variant-a	free:M+1.01..M+1.05	Runs only on profile variant-a
