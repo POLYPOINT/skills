@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,6 +50,33 @@ class PointerTest(unittest.TestCase):
                     checked = subprocess.run([GIT_LFS, "pointer", "--check", "--file", str(path)], cwd=work,
                                              env=pepfleet.tool_env(), capture_output=True, timeout=30)
                     self.assertEqual(checked.returncode, 0 if pointer else 1, checked.stderr)
+
+# A remote helper that notes what git sends it and accepts every push.
+RECORDER = r'''#!{python}
+import sys
+with open({log!r}, "a") as log:
+    for line in iter(sys.stdin.readline, ""):
+        log.write(line)
+        log.flush()
+        line = line.rstrip("\n")
+        if line == "capabilities":
+            sys.stdout.write("push\noption\n\n")
+        elif line.startswith("option "):
+            sys.stdout.write("unsupported\n")
+        elif line.startswith("list"):
+            sys.stdout.write("\n")
+        elif line.startswith("push "):
+            specs = [line]
+            for more in iter(sys.stdin.readline, ""):
+                log.write(more)
+                if not more.strip():
+                    break
+                specs.append(more.rstrip("\n"))
+            sys.stdout.write("".join(f"ok {{spec.split(':', 1)[1]}}\n" for spec in specs) + "\n")
+        elif not line:
+            break
+        sys.stdout.flush()
+'''
 
 
 class RemoteHelperTest(FleetCase):
@@ -203,6 +231,64 @@ class RemoteHelperTest(FleetCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.broker.pushes[0]["heads"], [[self.main, self.ref]])
         self.assertEqual(self.github(self.ref), self.main)
+
+    def test_git_names_the_source_head_for_the_push_task_py_makes(self):
+        """What a remote helper reads for `git push -q -u origin HEAD:refs/heads/<branch>` and `git push origin
+        HEAD`: a recording helper on a second remote answers ok and notes its input."""
+        log = self.box.root / "helper.log"
+        recorder = self.box.fakes / "git-remote-record"
+        recorder.write_text(RECORDER.format(python=sys.executable, log=str(log)))
+        recorder.chmod(0o755)
+        self.box.git("remote", "add", "probe", "record::7", cwd=self.worktree)
+        for spec in (f"HEAD:refs/heads/{self.branch}", "HEAD"):
+            log.write_text("")
+            result = self.push("-q", "-u", "probe", spec)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([line for line in log.read_text().splitlines() if line.startswith("push ")],
+                             [f"push HEAD:{self.ref}"], spec)
+
+    def test_head_to_the_branch_goes_as_the_branch(self):
+        sha = self.commit("first")
+        result = self.push("-q", "-u", "origin", f"HEAD:refs/heads/{self.branch}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.broker.pushes[0]["heads"], [[sha, self.ref]])
+        self.assertEqual(self.github(self.ref), sha)
+        self.assertEqual(self.box.git("config", f"branch.{self.branch}.remote", cwd=self.worktree), "origin")
+        second = self.commit("second")
+        self.assertEqual(self.push("origin", "HEAD").returncode, 0)
+        self.assertEqual(self.github(self.ref), second)
+
+    def test_head_away_from_the_branch_is_refused(self):
+        self.commit("first")
+        self.box.git("checkout", "-q", "--detach", "HEAD~1", cwd=self.worktree)
+        result = self.push("origin", f"HEAD:refs/heads/{self.branch}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"push the branch as itself: HEAD is at {self.main[:9]}, {self.ref} at ", result.stderr)
+        self.assertEqual(self.broker.seen("POST", "/v1/donor/push"), [])
+
+    def big_commit(self):
+        """A commit of 4 MiB that does not compress, over the fake broker's limit of 1 MiB."""
+        (self.worktree / "big.bin").write_bytes(os.urandom(4 << 20))
+        self.box.git("add", "big.bin", cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", "big", cwd=self.worktree)
+
+    def test_a_bundle_over_the_brokers_limit_is_the_brokers_refusal_not_a_broken_pipe(self):
+        self.broker.max_bundle = 1 << 20
+        self.big_commit()
+        result = self.push("origin", self.branch)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the bundle is larger than 1 MiB (HTTP 413)", result.stderr)
+        self.assertNotIn("Broken pipe", result.stderr)
+        self.assertIsNone(self.github(self.ref))
+
+    def test_a_push_the_broker_drops_says_so_with_its_size(self):
+        self.broker.drop_push = True
+        self.big_commit()
+        result = self.push("origin", self.branch)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, r"closed the connection without an answer to a request of 4\.\d MiB")
+        self.assertNotIn("Broken pipe", result.stderr)
+        self.assertEqual(len(self.broker.seen("POST", "/v1/donor/push")), 1)
 
     def test_a_dry_run_sends_nothing(self):
         self.commit("first")

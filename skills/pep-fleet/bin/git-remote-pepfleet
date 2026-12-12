@@ -6,9 +6,10 @@ with the address <n>. It speaks git's remote-helper protocol with the capabiliti
 
 - `list for-push` lists GitHub's main and the issue's branches with the broker's read token, through ls-remote and
   the pepfleet credential helper. git checks fast-forwards and leases against this list.
-- `push <src>:<dst>` takes refs/heads/<n>-<slug> only, pushed as itself. The helper bundles that one ref without
-  what GitHub has (its tip of the branch and main) and POSTs the bundle to the broker, which pushes it with the
-  fleet App. `option cas <ref>:<sha>`, from --force-with-lease, becomes the broker's lease, which a force needs.
+- `push <src>:<dst>` takes refs/heads/<n>-<slug> only, pushed as itself or from a source at its tip, such as HEAD.
+  The helper bundles that one ref without what GitHub has (its tip of the branch and main) and POSTs the bundle to
+  the broker, which pushes it with the fleet App. `option cas <ref>:<sha>`, from --force-with-lease, becomes the
+  broker's lease, which a force needs.
 - A bundle carries an LFS file's pointer, not its object. When the bundled commits add pointers whose objects are in
   the local LFS store, the POST is multipart/form-data instead: the part "bundle", then one part "lfs" per object,
   its filename the oid. The broker uploads the objects GitHub lacks before it pushes. An object not present locally
@@ -100,13 +101,20 @@ class Helper:
         prefix = f"refs/heads/{self.issue}-"
         if not source:
             raise FleetError("the broker deletes no branch")
-        if source != target:
+        if source != target and source.startswith("refs/"):
             raise FleetError(f"push the branch as itself, {prefix}<slug>, not {source} to {target}")
         slug = target[len(prefix):] if target.startswith(prefix) else None
         if slug is None or not SLUG.fullmatch(slug) or len(slug) > 100:
             raise FleetError(f"the broker pushes the claim's branch {prefix}<slug> only, the slug lower-case words "
                              "joined by dashes")
         sha = git("rev-parse", "--verify", "-q", f"{source}^{{commit}}").stdout.strip()
+        if source != target:
+            # git names the source as the command line did, HEAD for `git push origin HEAD:<ref>` and for a bare
+            # `git push origin HEAD`. The bundle carries the local branch, so the source has to be at its tip.
+            local = git("rev-parse", "--verify", "-q", f"{target}^{{commit}}", check=False).stdout.strip()
+            if local != sha:
+                raise FleetError(f"push the branch as itself: {source} is at {sha[:9]}, {target} at "
+                                 f"{local[:9] or 'nothing'}")
         lease = self.cas.get(target) or None
         if lease is not None and not SHA.fullmatch(lease):
             raise FleetError(f"the lease {lease} is no commit id")
