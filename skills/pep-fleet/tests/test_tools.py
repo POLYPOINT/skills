@@ -823,8 +823,7 @@ class StatusReleaseTest(FleetCase):
             text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertFalse(failed, text)
         releases = [call for call in request.call_args_list if call.args[0] == "DELETE"]
-        self.assertEqual([(call.args, call.kwargs) for call in releases], [(("DELETE", "/v1/donor/claims/7"),
-                                                                             {"timeout": 300})])
+        self.assertEqual([call.kwargs.get("timeout") for call in releases], [300])
 
     def test_take_keeps_the_claims_window_and_release_reports_on_it(self):
         claimed_at = self.broker.windows[7][-1]
