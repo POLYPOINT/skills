@@ -544,7 +544,7 @@ class Fleet:
                                  "yours before; take it again, or run fleet_release with issue "
                                  f"{issue}.{left}") from None
             try:
-                pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
+                pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS)
                 released = "released the claim again"
             except FleetError as release_error:
                 released = f"could not release the claim: {release_error}; run fleet_release with issue {issue}"
@@ -714,7 +714,7 @@ class Fleet:
         record = pepfleet.read_claim(issue) or {}
         answer = {}
         try:
-            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}")
+            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS)
             # The broker's message names the issue and says who goes on with it: a fleet host, or a developer or a
             # human.
             message = answer.get("message")
