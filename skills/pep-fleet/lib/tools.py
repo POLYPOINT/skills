@@ -192,6 +192,11 @@ def git(directory: Path, *args: str, timeout: float = GIT_SECONDS, check: bool =
     return result
 
 
+def git_fatal(result) -> str | None:
+    """git's reason for a failure: its first fatal line, as the lines after it are advice."""
+    return next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
+
+
 def branch_of(directory: Path) -> str:
     """The branch checked out in directory, "" for a detached HEAD."""
     return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
@@ -410,10 +415,14 @@ class Fleet:
         kept = dict(recorded)
         for name in [*REFERENCE_REPOS, *sorted((set(given) | set(recorded)) - set(REFERENCE_REPOS))]:
             path = given.get(name)
-            unknown = ("no vinculum checkout to read its clone URL from" if checkout is None else None if name in urls
-                       else f"{checkout / REFERENCE_NOTE} names no clone URL for it")
+            if checkout is None:
+                no_url = "no vinculum checkout to read its clone URL from"
+            elif name not in urls:
+                no_url = f"{checkout / REFERENCE_NOTE} names no clone URL for it"
+            else:
+                no_url = None
             if path:
-                top, why = (None, unknown) if unknown else own_checkout(path, urls[name])
+                top, why = (None, no_url) if no_url else own_checkout(path, urls[name])
                 if top:
                     kept[name] = top
                     say(name, f"uses {top}")
@@ -422,34 +431,30 @@ class Fleet:
                         + (f"; the recorded {recorded[name]} stays" if name in recorded else ""))
                 continue
             if path is None and name in recorded:
-                if unknown:
-                    say(name, f"recorded {recorded[name]}, not checked: {unknown}")
+                if no_url:
+                    say(name, f"recorded {recorded[name]}, not checked: {no_url}")
                 else:
                     top, why = own_checkout(recorded[name], urls[name])
                     say(name, f"uses {top}" if top else f"recorded {recorded[name]}, but {why}: {FORGET}")
                 continue
-            forgot = None
+            parts = []
             if path == "":
-                forgot = f"forgot {kept.pop(name)}" if name in kept else "no checkout was recorded to forget"
+                parts.append(f"forgot {kept.pop(name)}" if name in kept else "no checkout was recorded to forget")
             if name in REFERENCE_REPOS:
-                found = Fleet._in_repos(name, checkout, urls, extra)
-                say(name, f"{forgot}; {found}" if forgot else found)
-            else:
-                say(name, forgot)
+                parts.append(Fleet._in_repos(name, urls.get(name), no_url, extra))
+            say(name, "; ".join(parts))
         if kept != recorded:
             pepfleet.save_config(references=kept)
 
     @staticmethod
-    def _in_repos(name: str, checkout: Path | None, urls: dict, extra: tuple) -> str:
-        """A reference repo in ~/repos, cloned there when missing from the URL the checkout names."""
+    def _in_repos(name: str, url: str | None, no_url: str | None, extra: tuple) -> str:
+        """A reference repo in ~/repos, cloned there from url when missing; no_url says why there is no url."""
         target = reference_dir() / name
         if (target / ".git").exists():
             return f"present at {target}"
-        if checkout is None:
-            return "not cloned: no vinculum checkout to read its clone URL from"
-        if name not in urls:
-            return f"not cloned: {checkout / REFERENCE_NOTE} names no clone URL for it"
-        why = clone_reference(urls[name], target, extra)
+        if no_url:
+            return f"not cloned: {no_url}"
+        why = clone_reference(url, target, extra)
         return f"not cloned: {why}" if why else f"cloned into {target}"
 
     # --- fleet_health ------------------------------------------------------------------------------------------
@@ -593,7 +598,7 @@ class Fleet:
             parts.append(f"{' and '.join(missing)} missing in {repos}: run fleet_setup, which clones them with your "
                          "own git login, or give it your own checkouts in references; a task that needs one hands "
                          "back at that step")
-        return PASS if not (problems or missing) else WARN, "reference repos", "; ".join(parts)
+        return WARN if problems or missing else PASS, "reference repos", "; ".join(parts)
 
     @staticmethod
     def _disk() -> tuple:
@@ -1016,8 +1021,7 @@ def own_checkout(given: str, url: str) -> tuple:
         return None, f"{path} is no directory"
     result = git(Path(path), "rev-parse", "--show-toplevel", check=False, timeout=60, extra_env=READ_ONLY)
     if result.returncode:
-        fatal = next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
-        return None, f"{path} is no git checkout: {fatal or failure(result)}"
+        return None, f"{path} is no git checkout: {git_fatal(result) or failure(result)}"
     top = os.path.realpath(result.stdout.strip())
     if os.path.realpath(path) != top:
         return None, f"{path} is inside the checkout {top}, not its top level: give {top}"
@@ -1047,9 +1051,9 @@ def ado_repository(url: str) -> tuple | None:
 def same_repository(origin: str, url: str) -> bool:
     """Whether two clone URLs name one repository: on Azure DevOps by organisation, project and name, whatever the
     URL's form; elsewhere by host and path without scheme, login or .git, ignoring case."""
-    ado = ado_repository(origin), ado_repository(url)
-    if ado != (None, None):
-        return ado[0] == ado[1]
+    ado_origin, ado_url = ado_repository(origin), ado_repository(url)
+    if ado_origin or ado_url:
+        return ado_origin == ado_url
     return _host_path(origin) == _host_path(url)
 
 
@@ -1091,8 +1095,7 @@ def clone_reference(url: str, target: Path, extra_path: tuple) -> str | None:
                  timeout=CLONE_SECONDS, extra_path=extra_path)
     if result.returncode:
         shutil.rmtree(temp, ignore_errors=True)
-        # git's reason is its first fatal line; the lines after it are advice.
-        fatal = next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
+        fatal = git_fatal(result)
         return f"git clone exited {result.returncode}: {fatal}" if fatal else failure(result)
     try:
         os.replace(temp, target)
