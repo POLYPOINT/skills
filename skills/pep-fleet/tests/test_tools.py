@@ -539,6 +539,7 @@ class TakeTaskTest(FleetCase):
         text, failed = self.take(issue=7)
         self.assertTrue(failed)
         self.assertEqual(text, "#7 is blocked by #6 (HTTP 409)")
+        self.assertEqual(len(self.broker.seen("POST", "/v1/donor/claims/7")), 1)
         self.assertIsNone(pepfleet.read_claim(7))
         self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
 
@@ -609,6 +610,110 @@ class TakeTaskTest(FleetCase):
         self.assertTrue(failed)
         self.assertIn("The claim of #42 may have landed all the same: take it again with issue 42", text)
         self.assertGreater(timeouts[0], 300)
+
+    def test_a_take_answered_503_then_201_claims(self):
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("POST", "/v1/donor/claims/7")), 2)
+        self.assertIn(7, self.broker.claims)
+        self.assertEqual(pepfleet.read_claim(7)["branch"], "7-pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertTrue(pepfleet.key_file(7).exists())
+
+    def test_a_take_answered_503_four_times_claims_nothing(self):
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503, 503, 503, 503]
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertEqual(text, "the server answered HTTP 503 this time (HTTP 503)")
+        self.assertEqual(len(self.broker.seen("POST", "/v1/donor/claims/7")), 4)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_take_whose_503_landed_claims_on_the_renewal_its_retry_gets(self):
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.windows[7]), 1)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertTrue(pepfleet.key_file(7).with_name("7.pub").read_text().startswith("ssh-ed25519 "))
+
+    def test_a_failure_after_a_retried_take_was_renewed_keeps_the_claim(self):
+        # The retry cannot tell the claim its own first attempt made from a session's elsewhere, which a release ends.
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertEqual(text, "renewed your claim on #7, then failed: origin has no branch feature/gone, the issue's "
+                               "base branch. The claim stays, as the broker answered HTTP 503 first and then had it as "
+                               "yours: the first attempt may have made it, or a session elsewhere holds it; take it "
+                               "again, or run fleet_release with issue 7.")
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+
+    def test_a_failure_after_a_retried_take_on_a_broker_without_a_result_keeps_the_claim(self):
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [502]
+        self.broker.omit = {"session", "result"}
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("renewed your claim on #7, then failed", text)
+        self.assertIn("the broker answered HTTP 502 first", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+
+    def test_a_release_after_a_failed_take_answered_502_then_200_releases(self):
+        self.broker.bases[7] = "feature/gone"
+        self.broker.fail[("DELETE", "/v1/donor/claims/7")] = [502]
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("released the claim again", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 2)
+        self.assertNotIn(7, self.broker.claims)
+
+    def test_a_title_github_does_not_give_keeps_the_claim_and_names_the_branch_after_the_issue(self):
+        self.broker.fail[("GET", "/repos/acme/vinculum/issues/7")] = [503, 503, 503, 503]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("GET", "/repos/acme/vinculum/issues/7")), 4)
+        worktree = self.worktree(7, "task")
+        self.assertEqual(self.lines(text)[:3], [
+            "claimed #7",
+            "title: not read (GitHub answered HTTP 503 for #7), so a new branch is named after the issue number alone",
+            f"worktree: {worktree} on 7-task, from origin/main"])
+        self.assertEqual(self.box.git("symbolic-ref", "--short", "HEAD", cwd=worktree), "7-task")
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+        record = pepfleet.read_claim(7)
+        self.assertEqual((record["title"], record["url"], record["branch"]), (None, None, "7-task"))
+        status, failed = self.fleet.call("fleet_status", {})
+        self.assertFalse(failed, status)
+        self.assertIn(f"#7 7-task: worktree {worktree}, key {pepfleet.key_file(7)}, taken ", status)
+
+    def test_a_title_github_does_not_give_takes_an_earlier_attempts_branch(self):
+        sha = self.box.github_branch("7-earlier-attempt", {"work.txt": "half done\n"})
+        self.broker.fail[("GET", "/repos/acme/vinculum/issues/7")] = [502, 502, 502, 502]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "earlier-attempt")
+        self.assertEqual(self.box.git("rev-parse", "HEAD", cwd=worktree), sha)
+        self.assertIn(f"worktree: {worktree} on 7-earlier-attempt, from origin/7-earlier-attempt", text)
+
+    def test_a_title_read_answered_502_then_200_names_the_branch_after_the_title(self):
+        self.broker.fail[("GET", "/repos/acme/vinculum/issues/7")] = [502]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("GET", "/repos/acme/vinculum/issues/7")), 2)
+        self.assertTrue(text.startswith(f"claimed #7: {self.broker.titles[7]} (https://example.com/issues/7)\n"), text)
+        self.assertEqual(pepfleet.read_claim(7)["branch"], "7-pep-a-tidy-up-of-the-dienste-popup-which")
+
+    def test_a_title_read_github_refuses_is_not_asked_again_and_keeps_the_claim(self):
+        del self.broker.titles[7]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("GET", "/repos/acme/vinculum/issues/7")), 1)
+        self.assertIn("title: not read (GitHub answered HTTP 404 for #7)", text)
+        self.assertEqual(pepfleet.read_claim(7)["branch"], "7-task")
 
     def test_an_issue_and_a_feature_together_are_refused(self):
         text, failed = self.take(issue=7, feature=900)
@@ -975,7 +1080,18 @@ class StatusReleaseTest(FleetCase):
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertFalse(failed)
         self.assertIn("the broker holds no claim of yours on #7", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
         self.assertIsNone(pepfleet.read_claim(7))
+
+    def test_a_release_answered_502_then_200_releases(self):
+        self.broker.fail[("DELETE", "/v1/donor/claims/7")] = [502]
+        text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[0], self.broker.RELEASED.format(n=7))
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 2)
+        self.assertNotIn(7, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.key_file(7).exists())
 
     def test_a_failed_take_of_a_claim_held_before_keeps_it(self):
         self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
@@ -999,6 +1115,7 @@ class StatusReleaseTest(FleetCase):
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertTrue(failed)
         self.assertIn("The local record stays", text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 4)
         self.assertIsNotNone(pepfleet.read_claim(7))
 
 

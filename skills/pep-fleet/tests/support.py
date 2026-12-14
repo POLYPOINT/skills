@@ -334,7 +334,8 @@ class FakeBroker:
     bases names an issue's base branch, main otherwise; omit names the fields a claim answer leaves out, as an older
     broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
     connection; drop_push closes a push's connection without an answer. A donor route refuses a request without the
-    donor marker, as lend-broker does."""
+    donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
+    before it answers as itself again; with land, each of those requests acts before its failure answer."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -362,6 +363,8 @@ class FakeBroker:
         self.reports = []  # (issue, body) of each usage report taken
         self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
+        self.fail = {}  # (method, path) -> a list of the statuses its next answers take
+        self.land = False
         self.pushes = []
         self.max_bundle = None
         self.drop_push = False
@@ -421,7 +424,13 @@ class FakeBroker:
         if parsed.path.startswith("/v1/donor/") and entry["marker"] != ["1"]:
             self.answer(handler, 403, {"error": "the request carries no X-Fleet-Donor: 1"})
             return
-        status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
+        with self.lock:
+            failing = self.fail.get((method, parsed.path))
+            failure = failing.pop(0) if failing else None
+        if failure is None or self.land:
+            status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
+        if failure is not None:
+            status, answer = failure, {"error": f"the server answered HTTP {failure} this time"}
         self.answer(handler, status, answer)
 
     @staticmethod
@@ -631,6 +640,7 @@ class FleetCase(unittest.TestCase):
         self.box.env["PEP_FLEET_GITHUB_API"] = self.broker.url
         for patcher in (mock.patch.dict(os.environ, self.box.env, clear=True),
                         mock.patch.object(pepfleet, "_broker", None),
+                        mock.patch.object(pepfleet, "RETRY_WAITS", (0, 0, 0)),
                         mock.patch.object(pepfleet, "TAILSCALE_APP_CLI", str(self.box.root / "no-app")),
                         mock.patch.object(tools, "BREW_PATHS", (str(self.box.homebrew / "brew"),))):
             patcher.start()
