@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import time
 import unicodedata
 import uuid
@@ -911,12 +912,14 @@ def reference_urls(checkout: Path) -> dict:
 def clone_reference(url: str, target: Path, extra_path: tuple) -> str | None:
     """Clone a reference repo with the machine's own git credentials, never prompting: None, or why it failed. The
     clone is made beside the target and moved there once whole, so one the timeout stops leaves nothing that looks
-    present."""
-    if target.exists() and (not target.is_dir() or any(target.iterdir())):
-        return f"{target} exists and is no git checkout"
-    temp = target.with_name(f".{target.name}.pep-fleet-clone")
-    shutil.rmtree(temp, ignore_errors=True)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    present. Each clone has a staging directory of its own, so a setup that runs at the same time keeps its own."""
+    try:
+        if target.exists() and (not target.is_dir() or any(target.iterdir())):
+            return f"{target} exists and is no git checkout"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.pep-fleet-clone-", dir=str(target.parent)))
+    except OSError as error:
+        return f"no clone in {target.parent}: {error.strerror or error}"
     result = run(["git", "clone", "--filter=blob:none", "--", url, str(temp)], cwd=str(target.parent),
                  timeout=CLONE_SECONDS, extra_path=extra_path)
     if result.returncode:

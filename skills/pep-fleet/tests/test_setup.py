@@ -278,6 +278,21 @@ class ReferenceReposTest(FleetCase):
         self.assertEqual(lines["p2"], f"p2: not cloned: {self.repos / 'p2'} exists and is no git checkout")
         self.assertEqual((self.repos / "p2" / "notes.txt").read_text(), "mine\n")
 
+    def test_the_staging_clone_of_a_setup_running_at_the_same_time_is_left_alone(self):
+        self.box.reference_note({"p2": f"file://{self.box.reference_origin('p2')}", "ansible": "file:///nowhere"})
+        staging = self.repos / ".p2.pep-fleet-clone"  # the other setup's, until 0.5.0's fixed name
+        (staging / ".git").mkdir(parents=True)
+        lines = self.setup_lines()
+        self.assertEqual(lines["p2"], f"p2: cloned into {self.repos / 'p2'}")
+        self.assertTrue((staging / ".git").is_dir())
+
+    def test_a_file_where_the_repos_directory_belongs_is_a_line_for_each_repo_and_fails_no_setup(self):
+        self.box.reference_note({"p2": "file:///nowhere/p2.git", "ansible": "file:///nowhere/ansible.git"})
+        self.repos.write_text("not a directory\n")
+        lines = self.setup_lines()
+        for name in ("p2", "ansible"):
+            self.assertEqual(lines[name], f"{name}: not cloned: no clone in {self.repos}: File exists")
+
     def test_a_clone_that_needs_a_login_fails_at_once_and_prints_none(self):
         Unauthorized.seen = []
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Unauthorized)
