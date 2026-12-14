@@ -625,10 +625,27 @@ class TakeTaskTest(FleetCase):
         self.broker.fail[("POST", "/v1/donor/claims/7")] = [503, 503, 503, 503]
         text, failed = self.take(issue=7)
         self.assertTrue(failed)
-        self.assertEqual(text, "the server answered HTTP 503 this time (HTTP 503)")
+        self.assertEqual(text, "the server answered HTTP 503 this time (HTTP 503). The claim of #7 may have landed all "
+                               "the same: take it again with issue 7, or run fleet_release with issue 7")
         self.assertEqual(len(self.broker.seen("POST", "/v1/donor/claims/7")), 4)
         self.assertIsNone(pepfleet.read_claim(7))
         self.assertFalse(any(self.box.checkout.parent.glob("work-7-*")))
+
+    def test_a_take_of_the_next_task_whose_failed_retries_landed_names_the_issue(self):
+        # The broker made the claim and answered 502 each time: the caller learns which issue it holds.
+        self.broker.fail[("POST", "/v1/donor/claims/42")] = [502, 502, 502, 502]
+        self.broker.land = True
+        text, failed = self.take()
+        self.assertTrue(failed)
+        self.assertEqual(text, "the server answered HTTP 502 this time (HTTP 502). The claim of #42 may have landed "
+                               "all the same: take it again with issue 42, or run fleet_release with issue 42")
+        self.assertIn(42, self.broker.claims)
+        self.assertIsNone(pepfleet.read_claim(42))
+
+    def test_a_take_refused_at_once_is_not_said_to_have_landed(self):
+        self.broker.refuse[("POST", "/v1/donor/claims/7")] = (409, "#7 is closed: it is done or dropped")
+        text, failed = self.take(issue=7)
+        self.assertEqual((text, failed), ("#7 is closed: it is done or dropped (HTTP 409)", True))
 
     def test_a_take_whose_503_landed_claims_on_the_renewal_its_retry_gets(self):
         self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]

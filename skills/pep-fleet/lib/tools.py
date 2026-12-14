@@ -576,9 +576,10 @@ class Fleet:
         try:
             claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None},
                                        timeout=CLAIM_SECONDS, retry=True, statuses=statuses)
-        except BrokerError:
-            raise
         except FleetError as error:
+            # A refusal of the first attempt made no claim; after a retry an earlier attempt may have made one.
+            if isinstance(error, BrokerError) and len(statuses) < 2:
+                raise
             raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
         # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work. A
