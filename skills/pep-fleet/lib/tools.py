@@ -1038,7 +1038,11 @@ def own_checkout(given: str, url: str) -> tuple:
     if result.returncode or not origin:
         return None, f"{top} has no remote origin, so it is no clone of {url}"
     if not same_repository(origin, url):
-        return None, f"{top} is a clone of {without_password(origin)}, not {url}"
+        # A rule may rewrite url itself, to an alias of its server: then url as git fetches it is compared.
+        fetched = git(Path(top), "ls-remote", "--get-url", "--", url, check=False, timeout=60,
+                      extra_env=READ_ONLY).stdout.strip()
+        if not (fetched and same_repository(origin, fetched)):
+            return None, f"{top} is a clone of {without_password(origin)}, not {url}"
     return top, None
 
 

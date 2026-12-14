@@ -397,6 +397,13 @@ class ReferenceReposTest(FleetCase):
         self.box.git("config", f"url.file://{origin.parent}/.insteadOf", "legacy:", cwd=p2)
         self.assertEqual(self.setup_lines(references={"p2": str(p2)})["p2"], f"p2: uses {p2}")
 
+    def test_a_clone_of_the_noted_url_git_rewrites_is_compared_as_git_fetches_from_both(self):
+        origin = self.box.reference_origin("p2")
+        self.box.reference_note({"p2": f"file://{origin}", "ansible": "file:///nowhere/ansible.git"})
+        p2 = self.own("p2", f"file://{origin}")
+        self.box.git("config", "url.alias:v3/p2.insteadOf", f"file://{origin}", cwd=p2)
+        self.assertEqual(self.setup_lines(references={"p2": str(p2)})["p2"], f"p2: uses {p2}")
+
     def test_a_checkout_another_setup_records_meanwhile_stays_recorded(self):
         p2_origin, ansible_origin = self.box.reference_origin("p2"), self.box.reference_origin("ansible")
         self.box.reference_note({"p2": f"file://{p2_origin}", "ansible": f"file://{ansible_origin}"})
