@@ -7,6 +7,7 @@ import subprocess
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.support import LOGIN, PINS, REFERENCE_NOTE, FleetCase, pepfleet, tools
 
@@ -395,6 +396,20 @@ class ReferenceReposTest(FleetCase):
         p2 = self.own("p2", "legacy:p2.git")
         self.box.git("config", f"url.file://{origin.parent}/.insteadOf", "legacy:", cwd=p2)
         self.assertEqual(self.setup_lines(references={"p2": str(p2)})["p2"], f"p2: uses {p2}")
+
+    def test_a_checkout_another_setup_records_meanwhile_stays_recorded(self):
+        p2_origin, ansible_origin = self.box.reference_origin("p2"), self.box.reference_origin("ansible")
+        self.box.reference_note({"p2": f"file://{p2_origin}", "ansible": f"file://{ansible_origin}"})
+        p2, ansible = self.own("p2", f"file://{p2_origin}"), self.own("ansible", f"file://{ansible_origin}")
+        in_repos = tools.Fleet._in_repos
+
+        def meanwhile(name, *arguments):  # a second setup, given ansible, ends while this one clones it
+            pepfleet.save_config(references={"ansible": str(ansible)})
+            return in_repos(name, *arguments)
+
+        with mock.patch.object(tools.Fleet, "_in_repos", meanwhile):
+            self.assertEqual(self.setup_lines(references={"p2": str(p2)})["p2"], f"p2: uses {p2}")
+        self.assertEqual(pepfleet.config()["references"], {"p2": str(p2), "ansible": str(ansible)})
 
     def test_a_recorded_checkout_that_is_gone_is_said_and_not_cloned_until_an_empty_path_forgets_it(self):
         origin = self.box.reference_origin("p2")

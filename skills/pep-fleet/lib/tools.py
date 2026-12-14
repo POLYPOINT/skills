@@ -444,7 +444,14 @@ class Fleet:
                 parts.append(Fleet._in_repos(name, urls.get(name), no_url, extra))
             say(name, "; ".join(parts))
         if kept != recorded:
-            pepfleet.save_config(references=kept)
+            # This run's changes only, onto the record as it is now: another setup may have saved one meanwhile.
+            saved = recorded_references()
+            for name in set(kept) | set(recorded):
+                if name not in kept:
+                    saved.pop(name, None)
+                elif kept[name] != recorded.get(name):
+                    saved[name] = kept[name]
+            pepfleet.save_config(references=saved)
 
     @staticmethod
     def _in_repos(name: str, url: str | None, no_url: str | None, extra: tuple) -> str:
