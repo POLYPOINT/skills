@@ -54,7 +54,7 @@ TOKEN_SECONDS = 90
 # An answer a server sends when it could not reach GitHub or its own backend this time, which a request sent again
 # may get past.
 RETRY_STATUSES = (502, 503, 504)
-# The waits in seconds before each of the up to three retries of such an answer: four attempts in all.
+# Seconds before each retry of such an answer: four attempts in all.
 RETRY_WAITS = (1, 2, 4)
 # The CLI inside the macOS app, for a machine whose PATH has no tailscale.
 TAILSCALE_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"

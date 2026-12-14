@@ -860,7 +860,7 @@ def deploymate_rows() -> list:
     """The health rows (name, passed, detail) a DeployMate task needs to pass: the broker's env routes answer, and an
     env VM on the tailnet answers on ENV_PORTS."""
     try:
-        # Not asked again: a 503 here says the broker runs no DeployMate envs, which no retry changes.
+        # A 503 here says the broker runs no DeployMate envs, which no retry changes.
         pepfleet.request("GET", "/v1/donor/envs", timeout=ENVS_SECONDS, retry=False)
         envs = (True, "GET /v1/donor/envs answers")
     except FleetError as error:  # 503 from a broker without its DeployMate CLI
