@@ -7,9 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from tests.support import LOGIN, PINS, FleetCase, pepfleet, tools
-
-NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
+from tests.support import LOGIN, PINS, REFERENCE_NOTE, FleetCase, pepfleet, tools
 
 
 class SetupTest(FleetCase):
@@ -41,8 +39,8 @@ class SetupTest(FleetCase):
             f"vinculum: present at {self.box.checkout}, credential helper and LFS set",
             "mise: present",
             f"mise install: done in {self.box.checkout}",
-            f"p2: not cloned: {self.box.checkout / NOTE} names no clone URL for it",
-            f"ansible: not cloned: {self.box.checkout / NOTE} names no clone URL for it",
+            f"p2: not cloned: {self.box.checkout / REFERENCE_NOTE} names no clone URL for it",
+            f"ansible: not cloned: {self.box.checkout / REFERENCE_NOTE} names no clone URL for it",
             "Next: fleet_health.",
         ])
         self.assertEqual(self.brew_calls(), [])
@@ -89,8 +87,8 @@ class SetupTest(FleetCase):
             f"vinculum: cloned into {self.box.checkout}",
             "mise: installed",
             f"mise install: done in {self.box.checkout}",
-            f"p2: not cloned: {self.box.checkout / NOTE} names no clone URL for it",
-            f"ansible: not cloned: {self.box.checkout / NOTE} names no clone URL for it",
+            f"p2: not cloned: {self.box.checkout / REFERENCE_NOTE} names no clone URL for it",
+            f"ansible: not cloned: {self.box.checkout / REFERENCE_NOTE} names no clone URL for it",
             "Next: fleet_health.",
         ])
         self.assertEqual(self.brew_calls(), [["install", "colima"], ["install", "gh"], ["install", "git-lfs"],

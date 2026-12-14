@@ -53,6 +53,8 @@ PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "
 RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
 # The task skill's `claim.py release` of claim 7, as a session runs it.
 RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+# The checkout's note whose "Clone URLs" table names the reference repos' URLs.
+REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -238,7 +240,7 @@ class Sandbox:
 
     def reference_note(self, urls: dict, checkout: Path | None = None) -> Path:
         """The checkout's note on the reference repos, with a "Clone URLs" table of the urls."""
-        note = (checkout or self.checkout) / "_docs" / "10 Knowledge" / "Architecture" / "Reference Repos.md"
+        note = (checkout or self.checkout) / REFERENCE_NOTE
         note.parent.mkdir(parents=True, exist_ok=True)
         rows = "".join(f"| `{name}` | {url} |\n" for name, url in urls.items())
         note.write_text("# Reference repos\n\n- `p2` | not a row | outside the table |\n\n## Clone URLs\n\n"

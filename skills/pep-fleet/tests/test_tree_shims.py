@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 
 from tests.support import ROOT, FleetCase, pepfleet
 
@@ -38,7 +37,6 @@ class TreeShimTest(FleetCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(CLI.format(python=sys.executable))
         path.chmod(0o755)
-        return path
 
     def shim(self, name, cwd, *args, stdin="", **env):
         variables = {key: value for key, value in os.environ.items() if key != "DEPLOYMATE_ISSUE"}
@@ -119,9 +117,10 @@ class TreeShimTest(FleetCase):
         for name, relative in COMMANDS.items():
             with self.subTest(name=name):
                 shim = SHIMS / name
+                text = shim.read_text()
                 self.assertTrue(os.access(shim, os.X_OK))
-                self.assertIn(f'pepfleet.exec_tree_command("{name}", "{relative}", sys.argv)', shim.read_text())
-                self.assertEqual(Path(shim).read_text().splitlines()[0], "#!/usr/bin/env python3")
+                self.assertIn(f'pepfleet.exec_tree_command("{name}", "{relative}", sys.argv)', text)
+                self.assertEqual(text.splitlines()[0], "#!/usr/bin/env python3")
 
 
 if __name__ == "__main__":

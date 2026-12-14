@@ -185,7 +185,7 @@ class ShimPathHookTest(FleetCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
 
-    def sourced_gh(self, name="gh"):
+    def sourced_command(self, name="gh"):
         script = f"source {shlex.quote(str(self.env_file))} && command -v {name}"
         return subprocess.run(["/bin/bash", "-c", script], env=os.environ, capture_output=True, text=True).stdout.strip()
 
@@ -194,7 +194,7 @@ class ShimPathHookTest(FleetCase):
         self.hook()
         self.assertEqual(self.env_file.read_text(), f'export PATH={SHIMS}:"$PATH"\n')
         for name in ("gh", "deploymate", "fleet-secret"):
-            self.assertEqual(self.sourced_gh(name), str(SHIMS / name))
+            self.assertEqual(self.sourced_command(name), str(SHIMS / name))
 
     def test_a_plugin_root_with_a_space_is_quoted(self):
         root = self.box.root / "plugin cache" / "pep-fleet"
@@ -202,7 +202,7 @@ class ShimPathHookTest(FleetCase):
         os.symlink(ROOT, root)
         self.hook(root=root)
         self.assertEqual(self.env_file.read_text(), f"export PATH='{root}/shims':\"$PATH\"\n")
-        self.assertEqual(self.sourced_gh(), str(root / "shims" / "gh"))
+        self.assertEqual(self.sourced_command(), str(root / "shims" / "gh"))
 
     def test_the_line_goes_after_another_hooks_unterminated_line(self):
         self.env_file.write_text("export OTHER=1")

@@ -14,7 +14,8 @@ from unittest import mock
 from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_script, pepfleet, session_of
 
 SHELLS = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
-BROKER_MODE = ("DEPLOYMATE_BROKER_URL", "DEPLOYMATE_ISSUE", "DEPLOYMATE_SSH_KEY", "DEPLOYMATE_SESSION")
+# In the order the hook writes them.
+BROKER_MODE = ("DEPLOYMATE_ISSUE", "DEPLOYMATE_SSH_KEY", "DEPLOYMATE_SESSION", "DEPLOYMATE_BROKER_URL")
 
 
 class ToolchainHookTest(FleetCase):
@@ -51,6 +52,10 @@ class ToolchainHookTest(FleetCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.splitlines()
+
+    def exported(self):
+        """The left side of each line of the env file, `export <name>`, in its order."""
+        return [line.split("=", 1)[0] for line in self.env_file.read_text().splitlines()]
 
     def mise_calls(self):
         return [call[1:-1] for call in self.box.calls() if call[0] == "mise"]
@@ -114,9 +119,7 @@ class ToolchainHookTest(FleetCase):
         os.unlink(self.box.fakes / "mise")
         with self.assertRaisesRegex(pepfleet.FleetError, "^mise is not installed: run fleet_setup$"):
             self.start(self.worktree)
-        self.assertEqual([line.split("=", 1)[0] for line in self.env_file.read_text().splitlines()],
-                         ["export DEPLOYMATE_ISSUE", "export DEPLOYMATE_SSH_KEY", "export DEPLOYMATE_SESSION",
-                          "export DEPLOYMATE_BROKER_URL"])
+        self.assertEqual(self.exported(), [f"export {name}" for name in BROKER_MODE])
         os.unlink(self.env_file)
         with self.assertRaisesRegex(pepfleet.FleetError, "^mise is not installed: run fleet_setup$"):
             self.start(self.box.checkout)
@@ -127,7 +130,7 @@ class ToolchainHookTest(FleetCase):
         key = self.box.state / "pep-fleet" / "keys" / "7"
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                self.assertEqual(self.sourced(shell, *BROKER_MODE), [self.broker.url, "7", str(key), session_of(7)])
+                self.assertEqual(self.sourced(shell, *BROKER_MODE), ["7", str(key), session_of(7), self.broker.url])
         self.assertEqual(str(pepfleet.key_file(7)), str(key))
 
     def test_the_checkout_and_other_directories_get_no_broker_mode_variable(self):
@@ -161,7 +164,7 @@ class ToolchainHookTest(FleetCase):
                                                  "no peer tagged tag:fleet is online"), result.stderr)
         written = self.env_file.read_text()
         self.assertNotIn("DEPLOYMATE_BROKER_URL", written)
-        for name in BROKER_MODE[1:] + ("JAVA_HOME", "PATH"):
+        for name in BROKER_MODE[:-1] + ("JAVA_HOME", "PATH"):
             self.assertIn(f"export {name}=", written)
 
     def test_a_claim_without_a_session_gets_the_other_variables_and_says_so(self):
@@ -182,8 +185,7 @@ class ToolchainHookTest(FleetCase):
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
             self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
-        self.assertEqual([line.split("=", 1)[0] for line in self.env_file.read_text().splitlines()],
-                         [f"export {name}" for name in BROKER_MODE[1:] + BROKER_MODE[:1]])
+        self.assertEqual(self.exported(), [f"export {name}" for name in BROKER_MODE])
 
 
 if __name__ == "__main__":
