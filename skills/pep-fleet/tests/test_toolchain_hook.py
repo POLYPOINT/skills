@@ -1,4 +1,5 @@
-"""hooks/toolchain-env.py: a session in the checkout or a claim's worktree gets the toolchain mise resolves there."""
+"""hooks/toolchain-env.py: a session in the checkout or a claim's worktree gets the toolchain mise resolves there, and
+one in a claim's worktree the variables of the deploymate CLI's broker mode."""
 
 import io
 import json
@@ -10,9 +11,10 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_script, pepfleet
+from tests.support import PINS, TOOLCHAIN_HOOK, FleetCase, load_script, pepfleet, session_of
 
 SHELLS = [shell for shell in ("bash", "zsh") if shutil.which(shell)]
+BROKER_MODE = ("DEPLOYMATE_BROKER_URL", "DEPLOYMATE_ISSUE", "DEPLOYMATE_SSH_KEY", "DEPLOYMATE_SESSION")
 
 
 class ToolchainHookTest(FleetCase):
@@ -29,7 +31,8 @@ class ToolchainHookTest(FleetCase):
         pins = {**PINS, "node": "26.9.0"}
         (self.worktree / ".tool-versions").write_text("".join(f"{tool} {version}\n" for tool, version in pins.items()))
         self.box.mise_installed("node", "26.9.0")
-        pepfleet.write_claim({"issue": 7, "branch": "7-tidy-up", "worktree": str(self.worktree)})
+        pepfleet.write_claim({"issue": 7, "branch": "7-tidy-up", "worktree": str(self.worktree),
+                              "session": session_of(7)})
         self.env_file = self.box.root / "claude-env"
         patcher = mock.patch.dict(os.environ, {"CLAUDE_ENV_FILE": str(self.env_file)})
         patcher.start()
@@ -41,8 +44,8 @@ class ToolchainHookTest(FleetCase):
                                                "source": "startup", "cwd": str(cwd)})))
 
     def sourced(self, shell, *names):
-        """The variables after the env file is sourced, in a shell that starts with PATH=/usr/bin:/bin."""
-        script = '. "$1"; shift; for name in "$@"; do printenv "$name"; done'
+        """The variables set after the env file is sourced, in a shell that starts with PATH=/usr/bin:/bin."""
+        script = '. "$1"; shift; for name in "$@"; do printenv "$name" || :; done'
         argv = [shell, "-f", "-c", script, "sh"] if shell == "zsh" else [shell, "-c", script, "sh"]
         result = subprocess.run([*argv, str(self.env_file), *names], env={"PATH": "/usr/bin:/bin", "HOME": "/nowhere"},
                                 capture_output=True, text=True, timeout=30)
@@ -99,7 +102,7 @@ class ToolchainHookTest(FleetCase):
         self.start(self.worktree / "apis")
         self.assertEqual(self.env_file.read_text(), first)
         self.assertEqual(first.splitlines()[0], "export OTHER=1")
-        self.assertEqual(len(first.splitlines()), 3)
+        self.assertEqual(len(first.splitlines()), 1 + len(BROKER_MODE) + 2)
 
     def test_without_an_env_file_nothing_happens(self):
         with mock.patch.dict(os.environ):
@@ -107,11 +110,69 @@ class ToolchainHookTest(FleetCase):
             self.start(self.worktree)
         self.assertEqual(self.mise_calls(), [])
 
-    def test_without_mise_nothing_is_written(self):
+    def test_without_mise_a_claims_worktree_gets_only_the_broker_mode_variables(self):
         os.unlink(self.box.fakes / "mise")
-        with self.assertRaisesRegex(pepfleet.FleetError, "mise is not installed: run fleet_setup"):
+        with self.assertRaisesRegex(pepfleet.FleetError, "^mise is not installed: run fleet_setup$"):
             self.start(self.worktree)
+        self.assertEqual([line.split("=", 1)[0] for line in self.env_file.read_text().splitlines()],
+                         ["export DEPLOYMATE_ISSUE", "export DEPLOYMATE_SSH_KEY", "export DEPLOYMATE_SESSION",
+                          "export DEPLOYMATE_BROKER_URL"])
+        os.unlink(self.env_file)
+        with self.assertRaisesRegex(pepfleet.FleetError, "^mise is not installed: run fleet_setup$"):
+            self.start(self.box.checkout)
         self.assertFalse(self.env_file.exists())
+
+    def test_a_session_in_a_claims_worktree_gets_the_broker_mode_variables(self):
+        self.start(self.worktree / "apis")
+        key = self.box.state / "pep-fleet" / "keys" / "7"
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertEqual(self.sourced(shell, *BROKER_MODE), [self.broker.url, "7", str(key), session_of(7)])
+        self.assertEqual(str(pepfleet.key_file(7)), str(key))
+
+    def test_the_checkout_and_other_directories_get_no_broker_mode_variable(self):
+        self.start(self.box.checkout / "_fleet")
+        self.assertTrue(self.env_file.exists())
+        self.assertNotIn("DEPLOYMATE_", self.env_file.read_text())
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertEqual(self.sourced(shell, *BROKER_MODE), [])
+        os.unlink(self.env_file)
+        self.start(self.box.root / "repos")
+        self.assertFalse(self.env_file.exists())
+
+    def test_the_broker_url_is_the_one_a_search_found_before(self):
+        with mock.patch.dict(os.environ):
+            del os.environ["PEP_FLEET_BROKER"]
+            (pepfleet.state_dir() / "broker").write_text("http://100.64.0.9:8431\n")
+            self.start(self.worktree)
+        self.assertIn("export DEPLOYMATE_BROKER_URL=http://100.64.0.9:8431", self.env_file.read_text().splitlines())
+
+    def test_no_broker_is_one_line_on_stderr_and_the_other_variables_and_the_toolchain_are_written(self):
+        self.box.fake("tailscale")
+        self.box.tailscale()  # no tag:fleet peer online
+        env = {name: value for name, value in os.environ.items() if name != "PEP_FLEET_BROKER"}
+        result = subprocess.run([sys.executable, str(TOOLCHAIN_HOOK)], capture_output=True, text=True, env=env,
+                                input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.worktree)}),
+                                timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertTrue(result.stderr.startswith("pep-fleet toolchain: no broker, so DEPLOYMATE_BROKER_URL is not set: "
+                                                 "no peer tagged tag:fleet is online"), result.stderr)
+        written = self.env_file.read_text()
+        self.assertNotIn("DEPLOYMATE_BROKER_URL", written)
+        for name in BROKER_MODE[1:] + ("JAVA_HOME", "PATH"):
+            self.assertIn(f"export {name}=", written)
+
+    def test_a_claim_without_a_session_gets_the_other_variables_and_says_so(self):
+        pepfleet.write_claim({"issue": 7, "branch": "7-tidy-up", "worktree": str(self.worktree)})
+        with self.assertRaisesRegex(pepfleet.FleetError, "^the claim on #7 names no session, so DEPLOYMATE_SESSION "
+                                                         "is not set$"):
+            self.start(self.worktree)
+        written = self.env_file.read_text()
+        self.assertNotIn("DEPLOYMATE_SESSION", written)
+        self.assertIn("export DEPLOYMATE_ISSUE=7", written.splitlines())
+        self.assertIn("export JAVA_HOME=", written)
 
     def test_a_failing_mise_is_one_line_on_stderr_and_never_blocks(self):
         (self.box.root / "mise-fails").touch()
@@ -121,7 +182,8 @@ class ToolchainHookTest(FleetCase):
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
             self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
-        self.assertFalse(self.env_file.exists())
+        self.assertEqual([line.split("=", 1)[0] for line in self.env_file.read_text().splitlines()],
+                         [f"export {name}" for name in BROKER_MODE[1:] + BROKER_MODE[:1]])
 
 
 if __name__ == "__main__":
