@@ -587,8 +587,8 @@ class Fleet:
     @staticmethod
     def _references() -> tuple:
         """The reference repos row: each recorded checkout that still is a git checkout, which the toolchain hook
-        names to a claim's sessions, else REFERENCE_REPOS in ~/repos, where the checkout's tools look without one. A
-        WARN, as only a task that reads the repo needs it."""
+        names to a claim's sessions, else the repo in ~/repos, where the checkout's tools look without one; each of
+        REFERENCE_REPOS in neither is missing. A WARN, as only a task that reads the repo needs it."""
         repos, recorded = reference_dir(), recorded_references()
         found, home, problems, missing = [], [], [], []
         for name in [*REFERENCE_REPOS, *sorted(set(recorded) - set(REFERENCE_REPOS))]:
@@ -598,8 +598,10 @@ class Fleet:
                     found.append(f"{name} at {path}")
                     continue
                 problems.append(f"the recorded {name} checkout {path} is no git checkout: {FORGET}")
-            if name in REFERENCE_REPOS:
-                (home if (repos / name / ".git").exists() else missing).append(name)
+            if (repos / name / ".git").exists():
+                home.append(name)
+            elif name in REFERENCE_REPOS:
+                missing.append(name)
         parts = found + ([f"{' and '.join(home)} in {repos}"] if home else []) + problems
         if missing:
             parts.append(f"{' and '.join(missing)} missing in {repos}: run fleet_setup, which clones them with your "

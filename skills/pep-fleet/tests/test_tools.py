@@ -180,6 +180,17 @@ class HealthTest(FleetCase):
                                                                   f"p2 missing in {repos}: run fleet_setup"),
                         checks["WARN reference repos"])
 
+    def test_any_recorded_repo_that_is_gone_falls_back_to_repos(self):
+        gone = self.box.root / "own" / "pdx"
+        pepfleet.save_config(references={"pdx": str(gone)})
+        repos = Path(os.environ["HOME"]) / "repos"
+        self.box.git("init", "-q", str(repos / "pdx"))
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertEqual(checks["WARN reference repos"], f"WARN reference repos: p2 and ansible and pdx in {repos}; "
+                                                         f"the recorded pdx checkout {gone} is no git checkout: give "
+                                                         'fleet_setup its path in references again, or "" to forget it')
+
     def test_a_recorded_linked_worktree_whose_repository_moved_warns(self):
         clone = self.own("p2-main")
         self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
