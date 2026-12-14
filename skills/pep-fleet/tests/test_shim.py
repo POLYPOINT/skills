@@ -185,15 +185,16 @@ class ShimPathHookTest(FleetCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
 
-    def sourced_gh(self):
-        script = f"source {shlex.quote(str(self.env_file))} && command -v gh"
+    def sourced_gh(self, name="gh"):
+        script = f"source {shlex.quote(str(self.env_file))} && command -v {name}"
         return subprocess.run(["/bin/bash", "-c", script], env=os.environ, capture_output=True, text=True).stdout.strip()
 
     def test_the_hook_puts_the_shims_ahead_of_path_once(self):
         self.hook()
         self.hook()
         self.assertEqual(self.env_file.read_text(), f'export PATH={SHIMS}:"$PATH"\n')
-        self.assertEqual(self.sourced_gh(), str(SHIMS / "gh"))
+        for name in ("gh", "deploymate", "fleet-secret"):
+            self.assertEqual(self.sourced_gh(name), str(SHIMS / name))
 
     def test_a_plugin_root_with_a_space_is_quoted(self):
         root = self.box.root / "plugin cache" / "pep-fleet"

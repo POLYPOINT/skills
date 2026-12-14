@@ -1,4 +1,4 @@
-"""What the pep-fleet plugin's MCP server, hook and git helpers share.
+"""What the pep-fleet plugin's MCP server, hooks, git helpers and shims share.
 
 The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
 
@@ -30,6 +30,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -568,3 +569,41 @@ def _read_line(connection: socket.socket) -> bytes:
             break
         data += chunk
     return data
+
+
+# --- the shims of the checkout's own commands --------------------------------------------------------------------
+
+def tree_command(relative: str, cwd: str) -> str:
+    """The path of a command in the vinculum tree, relative to its root: in the git top level of cwd when that holds
+    it, as a claim's worktree and the checkout do, else in the worktree of the claim DEPLOYMATE_ISSUE names, which
+    the toolchain hook exports in a claim's sessions. FleetError with the reason when neither holds it."""
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, timeout=20)
+    if top.returncode == 0 and os.path.isfile(os.path.join(top.stdout.strip(), relative)):
+        return os.path.join(top.stdout.strip(), relative)
+    issue = os.environ.get("DEPLOYMATE_ISSUE", "").strip()
+    if not issue:
+        raise FleetError(f"{cwd} is in no git tree that holds {relative}, and DEPLOYMATE_ISSUE names no claim")
+    record = read_claim(int(issue)) if re.fullmatch(r"[0-9]+", issue) else None
+    worktree = record.get("worktree") if record else None
+    if not isinstance(worktree, str):
+        raise FleetError(f"{cwd} is in no git tree that holds {relative}, and this machine holds no claim on "
+                         f"DEPLOYMATE_ISSUE={issue}")
+    if not os.path.isfile(os.path.join(worktree, relative)):
+        raise FleetError(f"the worktree of the claim on #{issue}, {worktree}, holds no {relative}")
+    return os.path.join(worktree, relative)
+
+
+def exec_tree_command(name: str, relative: str, argv) -> int:
+    """Replace this process with the tree's command (tree_command), given argv's arguments, this process's stdin and
+    environment, so its exit code is the caller's. Returns only when it cannot: 1 without the command, 126 when the
+    command does not start."""
+    try:
+        path = tree_command(relative, os.getcwd())
+    except (FleetError, OSError) as error:
+        print(f"{name}: the pep-fleet shim has no {relative} to run: {error}", file=sys.stderr)
+        return 1
+    try:
+        os.execv(path, [path, *argv[1:]])
+    except OSError as error:
+        print(f"{name}: {path} did not start: {error.strerror or error}", file=sys.stderr)
+    return 126
