@@ -94,7 +94,7 @@ A report the broker does not take, for want of a broker, a timeout or an error, 
 
 ## State
 
-`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys, the server sockets, and each claim's window with the state of its usage report and the report sent first (`usage.json`), which outlives the claim's release. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it.
+`${XDG_STATE_HOME:-~/.local/state}/pep-fleet/`, readable by you only: the broker's address, the checkout, your claims, their SSH keys, the server sockets, and each claim's window with the state of its usage report and the report sent first (`usage.json`), which outlives the claim's release. `PEP_FLEET_BROKER` names the broker instead of searching the tailnet for it. Every request to the broker, the search's included, carries the header `X-Fleet-Donor: 1`. The broker refuses a donor request without it, and a web page open on this Mac cannot send it.
 
 ## Tests
 

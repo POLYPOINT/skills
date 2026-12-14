@@ -31,6 +31,11 @@ class DiscoveryTest(FleetCase):
         pepfleet._broker = None
         self.assertEqual(pepfleet.request("GET", "/v1/donor/whoami")["login"], LOGIN)
 
+    def test_the_search_and_a_request_carry_the_donor_marker(self):
+        self.box.tailscale(peers={"d": peer("127.0.0.1")})
+        self.assertEqual(pepfleet.request("GET", "/v1/donor/whoami")["login"], LOGIN)
+        self.assertEqual([entry["marker"] for entry in self.broker.seen("GET", "/v1/donor/whoami")], [["1"], ["1"]])
+
     def test_a_kept_url_that_no_longer_connects_is_searched_for_again(self):
         self.box.tailscale(peers={"d": peer("127.0.0.1")})
         (pepfleet.state_dir() / "broker").write_text("http://127.0.0.1:9\n")
