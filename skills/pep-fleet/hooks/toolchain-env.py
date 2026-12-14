@@ -43,7 +43,7 @@ def fleet_root(cwd: str, record: dict | None) -> str | None:
 
 
 def broker_mode(record: dict) -> tuple:
-    """(the export lines of the deploymate CLI's broker mode for the claim, why one is missing or None)."""
+    """(the export lines of the deploymate CLI's broker mode for the claim, the reason for each it leaves out)."""
     issue = record["issue"]
     lines = [f"export DEPLOYMATE_ISSUE={issue}",
              f"export DEPLOYMATE_SSH_KEY={shlex.quote(str(pepfleet.key_file(issue)))}"]
@@ -57,7 +57,7 @@ def broker_mode(record: dict) -> tuple:
         lines.append(f"export DEPLOYMATE_BROKER_URL={shlex.quote(pepfleet.broker_url())}")
     except pepfleet.FleetError as error:
         missing.append(f"no broker, so DEPLOYMATE_BROKER_URL is not set: {error}")
-    return lines, "; ".join(missing) or None
+    return lines, missing
 
 
 def exports(root: str) -> list:
@@ -104,9 +104,8 @@ def main(stream) -> None:
     record = pepfleet.claim_for(cwd)
     problems = []
     if record is not None:
-        lines, why = broker_mode(record)
+        lines, problems = broker_mode(record)
         append(env_file, lines)
-        problems += [why] if why else []
     root = fleet_root(cwd, record)
     if root is not None and os.path.isdir(root):
         try:

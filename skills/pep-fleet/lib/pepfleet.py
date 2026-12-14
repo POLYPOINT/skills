@@ -578,8 +578,9 @@ def tree_command(relative: str, cwd: str) -> str:
     it, as a claim's worktree and the checkout do, else in the worktree of the claim DEPLOYMATE_ISSUE names, which
     the toolchain hook exports in a claim's sessions. FleetError with the reason when neither holds it."""
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, timeout=20)
-    if top.returncode == 0 and os.path.isfile(os.path.join(top.stdout.strip(), relative)):
-        return os.path.join(top.stdout.strip(), relative)
+    path = os.path.join(top.stdout.strip(), relative)
+    if top.returncode == 0 and os.path.isfile(path):
+        return path
     issue = os.environ.get("DEPLOYMATE_ISSUE", "").strip()
     if not issue:
         raise FleetError(f"{cwd} is in no git tree that holds {relative}, and DEPLOYMATE_ISSUE names no claim")
@@ -588,9 +589,10 @@ def tree_command(relative: str, cwd: str) -> str:
     if not isinstance(worktree, str):
         raise FleetError(f"{cwd} is in no git tree that holds {relative}, and this machine holds no claim on "
                          f"DEPLOYMATE_ISSUE={issue}")
-    if not os.path.isfile(os.path.join(worktree, relative)):
+    path = os.path.join(worktree, relative)
+    if not os.path.isfile(path):
         raise FleetError(f"the worktree of the claim on #{issue}, {worktree}, holds no {relative}")
-    return os.path.join(worktree, relative)
+    return path
 
 
 def exec_tree_command(name: str, relative: str, argv) -> int:

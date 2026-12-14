@@ -419,13 +419,13 @@ class Fleet:
             add("token", True, f"a read token for {token.get('repository')} mints")
         except FleetError as error:
             add("token", False, str(error))
-        missing = [name for name in REFERENCE_REPOS if not (reference_dir() / name / ".git").exists()]
+        repos = reference_dir()
+        missing = [name for name in REFERENCE_REPOS if not (repos / name / ".git").exists()]
         if missing:
-            rows.append((WARN, "reference repos", f"{' and '.join(missing)} missing in {reference_dir()}: run "
-                         "fleet_setup, which clones them with your own git login; a task that needs one hands back "
-                         "at that step"))
+            rows.append((WARN, "reference repos", f"{' and '.join(missing)} missing in {repos}: run fleet_setup, "
+                         "which clones them with your own git login; a task that needs one hands back at that step"))
         else:
-            add("reference repos", True, f"{' and '.join(REFERENCE_REPOS)} in {reference_dir()}")
+            add("reference repos", True, f"{' and '.join(REFERENCE_REPOS)} in {repos}")
         lines = [f"{state} {name}: {detail}" for state, name, detail in rows]
         lines.append("capabilities: " + (", ".join(capabilities(docker, deploymate)) or "none"))
         return "\n".join(lines), any(state == FAIL for state, _, _ in rows)
@@ -832,8 +832,10 @@ def docker_answers(extra_path=()) -> bool:
 def capabilities(docker: bool, deploymate: list) -> list:
     """What the machine offers the broker's next: docker while docker info answers, deploymate while every row of
     deploymate_rows passes."""
-    return [name for name, offered in (("docker", docker), ("deploymate", all(row[1] for row in deploymate)))
-            if offered]
+    offered = ["docker"] if docker else []
+    if all(passed for _, passed, _ in deploymate):
+        offered.append("deploymate")
+    return offered
 
 
 def deploymate_rows() -> list:
@@ -857,9 +859,9 @@ def env_reach() -> tuple:
     if status.get("BackendState") != "Running":  # a stopped client lists no peer online
         return False, f"Tailscale is {status.get('BackendState') or 'not running'}, so no env VM is in reach"
     peers = pepfleet.tagged_peers(status, ENV_TAG)
-    ports = " and ".join(str(port) for port in ENV_PORTS)
     if not peers:
         return True, f"no {ENV_TAG} peer is online, so there is no env VM to reach yet"
+    ports = " and ".join(str(port) for port in ENV_PORTS)
     tried = peers[:REACH_PEERS]
     probes = [(ipv4, port) for _, ipv4 in tried for port in ENV_PORTS]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
