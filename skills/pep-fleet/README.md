@@ -39,7 +39,7 @@ Each of them needs a running Claude Code session with the plugin, which runs the
 
 ## DeployMate tasks
 
-A task that tests against a PEP environment runs the checkout's `deploymate` CLI in broker mode: the broker creates, lists and deletes the envs of your claim, DeployMate VMs on the tailnet, and the CLI reaches them over the tailnet with the claim's SSH key. The broker hands you such a task only when `fleet_health` offers `deploymate`.
+A task that tests against a PEP environment runs the checkout's `deploymate` CLI in broker mode: the broker creates, lists and deletes the envs of your claim, DeployMate VMs on the tailnet, and the CLI reaches them over the tailnet with the claim's SSH key. The broker hands you such a task as the next one only when `fleet_health` offers `deploymate`; an issue you name is claimed whatever it needs, so run `fleet_health` first.
 
 The toolchain hook exports four variables in a session that starts in a claim's worktree, and nowhere else, the checkout included:
 
