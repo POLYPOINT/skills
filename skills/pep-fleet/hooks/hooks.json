@@ -1,5 +1,5 @@
 {
-  "description": "Puts the plugin's gh shim ahead of PATH for the session's Bash commands, and the checkout's pinned toolchain on PATH in the checkout and in a claim's worktree, and renews the lease of the fleet task claim whose worktree the session works in.",
+  "description": "Puts the plugin's shims (gh, fleet-secret, deploymate) ahead of PATH for the session's Bash commands, the checkout's pinned toolchain on PATH in the checkout and in a claim's worktree, and the deploymate CLI's broker mode variables in a claim's worktree, and renews the lease of the fleet task claim whose worktree the session works in.",
   "hooks": {
     "SessionStart": [
       {
@@ -14,7 +14,7 @@
             "type": "command",
             "command": "python3",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/toolchain-env.py"],
-            "timeout": 60
+            "timeout": 90
           }
         ]
       }

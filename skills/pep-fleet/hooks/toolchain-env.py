@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""SessionStart hook: the toolchain the checkout pins, active in the session's Bash commands.
+"""SessionStart hook: the toolchain the checkout pins, active in the session's Bash commands, and in a claim's
+worktree the deploymate CLI's broker mode.
 
 When the session starts in the vinculum checkout or in the worktree of a claim this machine holds, the hook asks
 mise there for the toolchain and appends export lines to $CLAUDE_ENV_FILE, which Claude Code sources before each
@@ -7,7 +8,14 @@ Bash command: the variables `mise env --json` gives, such as JAVA_HOME, and the 
 `mise bin-paths` put in front of PATH. PATH itself is not written down, since the PATH this process sees can be
 shorter than the one the Bash commands get. A line the file holds already is not written again.
 
+In a claim's worktree, found as the gh shim finds it, after `git worktree move` too (pepfleet.claim_at), it first
+exports what the deploymate CLI's broker mode reads: DEPLOYMATE_BROKER_URL, the broker; DEPLOYMATE_ISSUE, the
+claim's issue; DEPLOYMATE_SSH_KEY, the claim's private key, whose .pub half the CLI sends on create;
+DEPLOYMATE_SESSION, the claim's session. The checkout gets none of them.
+
 Anywhere else the hook does nothing. It never blocks the session: a failure is one line on stderr, and it exits 0.
+Finding the broker searches the tailnet only when no search found it before, as fleet_take_task's did; that search,
+up to 23 s, and mise's two calls of up to TIMEOUT each stay within the 90 s hooks.json gives the hook.
 """
 
 from __future__ import annotations
@@ -27,13 +35,30 @@ TIMEOUT = 20
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def fleet_root(cwd: str) -> str | None:
-    """The claim's worktree or the checkout that holds cwd."""
-    record = pepfleet.claim_for(cwd)
+def fleet_root(cwd: str, record: dict | None) -> str | None:
+    """The worktree of the claim record cwd lies in, else the checkout that holds cwd."""
     if record is not None:
         return record["worktree"]
     checkout = os.path.realpath(pepfleet.checkout_path())
     return checkout if pepfleet.within(cwd, checkout) else None
+
+
+def broker_mode(record: dict) -> tuple:
+    """(the export lines of the deploymate CLI's broker mode for the claim, the reason for each it leaves out)."""
+    issue = record["issue"]
+    lines = [f"export DEPLOYMATE_ISSUE={issue}",
+             f"export DEPLOYMATE_SSH_KEY={shlex.quote(str(pepfleet.key_file(issue)))}"]
+    missing = []
+    session = record.get("session")
+    if isinstance(session, str) and session:
+        lines.append(f"export DEPLOYMATE_SESSION={shlex.quote(session)}")
+    else:
+        missing.append(f"the claim on #{issue} names no session, so DEPLOYMATE_SESSION is not set")
+    try:
+        lines.append(f"export DEPLOYMATE_BROKER_URL={shlex.quote(pepfleet.broker_url())}")
+    except pepfleet.FleetError as error:
+        missing.append(f"no broker, so DEPLOYMATE_BROKER_URL is not set: {error}")
+    return lines, missing
 
 
 def exports(root: str) -> list:
@@ -77,9 +102,25 @@ def main(stream) -> None:
     cwd, env_file = event.get("cwd"), os.environ.get("CLAUDE_ENV_FILE")
     if not (isinstance(cwd, str) and cwd and env_file):
         return
-    root = fleet_root(cwd)
+    problems = []
+    try:
+        issue = pepfleet.claim_at(cwd)  # as the gh shim finds it, also where `git worktree move` took it
+    except OSError as error:
+        issue = None
+        problems.append(f"no broker mode: git cannot read the config of {cwd}: {error}")
+    claim = pepfleet.read_claim(issue) if issue is not None else None
+    if claim is not None:
+        lines, missing = broker_mode(claim)
+        problems.extend(missing)
+        append(env_file, lines)
+    root = fleet_root(cwd, pepfleet.claim_for(cwd))
     if root is not None and os.path.isdir(root):
-        append(env_file, exports(root))
+        try:
+            append(env_file, exports(root))
+        except pepfleet.FleetError as error:
+            problems.append(str(error))
+    if problems:
+        raise pepfleet.FleetError("; ".join(problems))
 
 
 if __name__ == "__main__":

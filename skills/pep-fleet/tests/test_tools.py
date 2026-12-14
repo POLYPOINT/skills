@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, load_script, pepfleet, run_hook, server,
-                           session_of, stamp, tools, usage)
+from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, Listener, load_script, pepfleet,
+                           refused_port, run_hook, server, session_of, stamp, tools, usage)
 from tests.test_usage import OPUS, Session, tokens
 
 Usage = collections.namedtuple("Usage", "total used free")
@@ -30,9 +30,21 @@ class HealthTest(FleetCase):
         self.box.docker_up()
         for tool, version in PINS.items():
             self.box.mise_installed(tool, version)
+        self.box.reference_checkouts("p2", "ansible")
         patcher = mock.patch.object(tools.shutil, "disk_usage", return_value=PLENTY)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def env_ports(self, *ports):
+        """The ports env reach tries, in place of ssh's and Oracle's."""
+        patcher = mock.patch.object(tools, "ENV_PORTS", ports)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def listening(self):
+        listener = Listener()
+        self.addCleanup(listener.close)
+        return listener.port
 
     def health(self):
         text, failed = self.fleet.health()
@@ -48,8 +60,9 @@ class HealthTest(FleetCase):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
         self.assertEqual([line.split(":")[0] for line in lines],
-                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker",
-                          "PASS disk", "PASS checkout", "PASS token", "capabilities"])
+                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker", "PASS envs",
+                          "PASS env reach", "PASS disk", "PASS checkout", "PASS token", "PASS reference repos",
+                          "capabilities"])
         self.assertIn(f"logged in as {LOGIN}", checks["PASS tailnet"])
         self.assertIn(f"{self.broker.url} knows you as {LOGIN}, a lender", checks["PASS broker"])
         self.assertIn("claude 2.1.334, codex 0.130.0 as pinned", checks["PASS versions"])
@@ -58,7 +71,81 @@ class HealthTest(FleetCase):
         self.assertIn("200.0 GB free of 500.0 GB (40%)", checks["PASS disk"])
         self.assertIn("clean main at", checks["PASS checkout"])
         self.assertIn("a read token for acme/vinculum mints", checks["PASS token"])
-        self.assertEqual(checks["capabilities"], "capabilities: docker (deploymate is not offered yet)")
+        self.assertEqual(checks["PASS envs"], "PASS envs: GET /v1/donor/envs answers")
+        self.assertEqual(checks["PASS env reach"], "PASS env reach: no tag:deploymate peer is online, so there is no "
+                                                   "env VM to reach yet")
+        repos = Path(os.environ["HOME"]) / "repos"
+        self.assertEqual(checks["PASS reference repos"], f"PASS reference repos: p2 and ansible in {repos}")
+        self.assertEqual(checks["capabilities"], "capabilities: docker, deploymate")
+
+    def test_a_broker_without_env_routes_fails_envs_and_offers_no_deploymate(self):
+        self.broker.refuse[("GET", "/v1/donor/envs")] = (503, "the broker runs no DeployMate envs: it runs without "
+                                                               "-deploymate")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL envs"], "FAIL envs: GET /v1/donor/envs: the broker runs no DeployMate envs: it "
+                                              "runs without -deploymate (HTTP 503)")
+        self.assertIn("PASS env reach", checks)
+        self.assertEqual(checks["capabilities"], "capabilities: docker")
+
+    def test_an_env_that_answers_on_both_ports_passes_env_reach(self):
+        self.env_ports(self.listening(), self.listening())
+        self.box.tailscale(peers={"a": self.box.env_peer("env-x", "127.0.0.1"),
+                                  "b": self.box.env_peer("fleet-host", "127.0.0.1", tags=("tag:fleet",))})
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        ssh, oracle = tools.ENV_PORTS
+        self.assertEqual(checks["PASS env reach"], f"PASS env reach: env-x (127.0.0.1) answers on {ssh} and "
+                                                   f"{oracle}")
+        self.assertEqual(checks["capabilities"], "capabilities: docker, deploymate")
+
+    def test_envs_that_answer_on_one_port_only_fail_env_reach_naming_how_many_were_tried(self):
+        ssh, oracle = self.listening(), refused_port()
+        self.env_ports(ssh, oracle)
+        self.box.tailscale(peers={"a": self.box.env_peer("env-a"), "b": self.box.env_peer("env-b"),
+                                  "c": self.box.env_peer("env-c", online=False)})
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL env reach"], f"FAIL env reach: none of the 2 tag:deploymate peers tried answers "
+                                                   f"on both {ssh} and {oracle}: env-a (127.0.0.1): {oracle} "
+                                                   f"Connection refused; env-b (127.0.0.1): {oracle} Connection "
+                                                   "refused")
+        self.assertEqual(checks["capabilities"], "capabilities: docker")
+
+    def test_env_reach_tries_a_few_envs_at_once_within_its_timeout(self):
+        # 192.0.2.0/24 is for documentation (RFC 5737): no host answers there, so each connect waits out its timeout.
+        self.env_ports(22, 1521)
+        peers = {str(n): self.box.env_peer(f"env-{n}", f"192.0.2.{n}") for n in range(1, 7)}
+        self.box.tailscale(peers=peers)
+        with mock.patch.object(tools, "REACH_SECONDS", 1):
+            started = time.monotonic()
+            checks, _, failed = self.health()
+            took = time.monotonic() - started
+        self.assertTrue(failed)
+        self.assertTrue(checks["FAIL env reach"].startswith(
+            "FAIL env reach: none of the 4 tag:deploymate peers tried, of 6 online, answers on both 22 and 1521: "),
+            checks["FAIL env reach"])
+        self.assertEqual(checks["FAIL env reach"].count("(192.0.2."), 4)
+        self.assertLess(took, 6, "eight connects of 1 s each ran one after another")
+
+    def test_a_tailnet_that_is_not_running_fails_env_reach(self):
+        self.box.tailscale(backend="Stopped")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["FAIL env reach"], "FAIL env reach: Tailscale is Stopped, so no env VM is in reach")
+        self.assertEqual(checks["capabilities"], "capabilities: docker")
+
+    def test_a_missing_reference_repo_warns_and_fails_no_health(self):
+        shutil.rmtree(Path(os.environ["HOME"]) / "repos" / "ansible")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        repos = Path(os.environ["HOME"]) / "repos"
+        self.assertEqual(checks["WARN reference repos"], f"WARN reference repos: ansible missing in {repos}: run "
+                                                         "fleet_setup, which clones them with your own git login; a "
+                                                         "task that needs one hands back at that step")
+        shutil.rmtree(repos / "p2")
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertIn("WARN reference repos: p2 and ansible missing in", checks["WARN reference repos"])
 
     def test_a_tailnet_login_the_broker_does_not_see_fails(self):
         self.box.tailscale(login="someone@example.org")
@@ -73,7 +160,10 @@ class HealthTest(FleetCase):
         self.assertTrue(failed)
         self.assertIn("Tailscale is Stopped", checks["FAIL tailnet"])
         self.assertIn("does not answer", checks["FAIL broker"])
+        self.assertIn("GET /v1/donor/envs: the broker at", checks["FAIL envs"])
+        self.assertIn("does not answer", checks["FAIL envs"])
         self.assertIn("FAIL token", checks)
+        self.assertEqual(checks["capabilities"], "capabilities: docker")
 
     def test_no_codex_passes_and_says_where_the_codex_review_goes(self):
         os.unlink(self.box.fakes / "codex")
@@ -150,12 +240,15 @@ class HealthTest(FleetCase):
                                                    "core:java@temurin-25.0.4.1+1.0.LTS: HTTP status client error (404 "
                                                    "Not Found)")
 
-    def test_without_docker_the_line_fails_and_no_capability_is_offered(self):
+    def test_without_docker_the_line_fails_and_docker_is_not_offered(self):
         os.unlink(self.box.root / "docker-up")
         checks, _, failed = self.health()
         self.assertTrue(failed)
         self.assertIn("FAIL docker", checks)
-        self.assertEqual(checks["capabilities"], "capabilities: none (deploymate is not offered yet)")
+        self.assertEqual(checks["capabilities"], "capabilities: deploymate")
+        self.broker.refuse[("GET", "/v1/donor/envs")] = (503, "no envs")
+        checks, _, _ = self.health()
+        self.assertEqual(checks["capabilities"], "capabilities: none")
 
     def test_little_disk_fails_at_the_fleets_floor(self):
         with mock.patch.object(tools.shutil, "disk_usage", return_value=Usage(500 * 10 ** 9, 0, 49_990_000_000)):
@@ -365,6 +458,46 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(text, "mise is not installed, and the task's worktree needs its toolchain: run fleet_setup "
                                "first")
         self.assertEqual(self.broker.requests, [])
+
+    def env_in_reach(self):
+        """Tailscale with an env VM online that answers on both ports env reach tries."""
+        listeners = [Listener(), Listener()]
+        for listener in listeners:
+            self.addCleanup(listener.close)
+        patcher = mock.patch.object(tools, "ENV_PORTS", tuple(listener.port for listener in listeners))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.box.fake("tailscale")
+        self.box.tailscale(peers={"a": self.box.env_peer("env-x")})
+
+    def test_a_machine_whose_env_routes_and_reach_pass_asks_for_docker_and_deploymate_tasks(self):
+        self.env_in_reach()
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next")[0]["query"], {"capabilities": "docker,deploymate"})
+        os.unlink(self.box.root / "docker-up")
+        self.broker.next = {**self.broker.next, "issue": 43, "title": "Another thing"}
+        self.take()
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next")[1]["query"], {"capabilities": "deploymate"})
+
+    def test_without_env_routes_or_reach_the_next_task_is_asked_without_deploymate(self):
+        self.env_in_reach()
+        self.broker.refuse[("GET", "/v1/donor/envs")] = (503, "the broker runs no DeployMate envs")
+        self.take()
+        self.box.tailscale(backend="Stopped")
+        self.broker.refuse.clear()
+        self.broker.next = {**self.broker.next, "issue": 43, "title": "Another thing"}
+        self.take()
+        self.assertEqual([entry["query"] for entry in self.broker.seen("GET", "/v1/donor/next")],
+                         [{"capabilities": "docker"}, {"capabilities": "docker"}])
+        self.assertEqual(len(self.broker.seen("GET", "/v1/donor/envs")), 2)
+
+    def test_named_issues_ask_no_capabilities(self):
+        self.env_in_reach()
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/next"), [])
+        self.assertEqual(self.broker.seen("GET", "/v1/donor/envs"), [])
 
     def test_no_argument_takes_the_next_task_with_the_machines_capabilities(self):
         text, failed = self.take()

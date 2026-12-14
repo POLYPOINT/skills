@@ -53,6 +53,8 @@ PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "
 RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
 # The task skill's `claim.py release` of claim 7, as a session runs it.
 RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+# The checkout's note whose "Clone URLs" table names the reference repos' URLs.
+REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -219,6 +221,37 @@ class Sandbox:
     def docker_up(self) -> None:
         (self.root / "docker-up").touch()
 
+    def env_peer(self, name: str, ipv4: str = "127.0.0.1", online: bool = True, tags=("tag:deploymate",)) -> dict:
+        """A peer of the tailscale status, an env VM by default."""
+        return {"HostName": name, "Online": online, "Tags": list(tags), "TailscaleIPs": [ipv4, "fd7a:115c:a1e0::1"]}
+
+    def reference_origin(self, name: str) -> Path:
+        """A bare repository of one commit that takes partial clones, as a reference repo's origin."""
+        seed = self.root / "reference-seeds" / name
+        seed.mkdir(parents=True)
+        self.git("init", "-q", cwd=seed)
+        (seed / "README.md").write_text(f"{name}\n")
+        self.git("add", "-A", cwd=seed)
+        self.git("commit", "-q", "-m", name, cwd=seed)
+        bare = self.root / "reference-origins" / f"{name}.git"
+        self.git("clone", "-q", "--bare", str(seed), str(bare))
+        self.git("-C", str(bare), "config", "uploadpack.allowFilter", "true")
+        return bare
+
+    def reference_note(self, urls: dict, checkout: Path | None = None) -> Path:
+        """The checkout's note on the reference repos, with a "Clone URLs" table of the urls."""
+        note = (checkout or self.checkout) / REFERENCE_NOTE
+        note.parent.mkdir(parents=True, exist_ok=True)
+        rows = "".join(f"| `{name}` | {url} |\n" for name, url in urls.items())
+        note.write_text("# Reference repos\n\n- `p2` | not a row | outside the table |\n\n## Clone URLs\n\n"
+                        f"| Checkout | Clone URL |\n| --- | --- |\n{rows}\n## Later\n\n| `ansible` | elsewhere |\n")
+        return note
+
+    def reference_checkouts(self, *names: str) -> None:
+        """Reference checkouts present in ~/repos."""
+        for name in names:
+            self.git("init", "-q", str(Path(self.env["HOME"]) / "repos" / name))
+
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True)
         if result.returncode:
@@ -312,6 +345,7 @@ class FakeBroker:
                        "named_kind": "team developer"}
         self.next = {"issue": 42, "title": "Make the thing work", "url": "https://example.com/issues/42",
                      "kind": "lender", "base_branch": "main"}
+        self.envs = []  # the donor's envs GET /v1/donor/envs lists
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
         self.bases = {}
         self.omit = set()
@@ -414,6 +448,8 @@ class FakeBroker:
         parts = path.strip("/").split("/")
         if method == "GET" and path == "/v1/donor/whoami":
             return 200, self.whoami
+        if method == "GET" and path == "/v1/donor/envs":
+            return 200, self.envs
         if method == "GET" and path == "/v1/donor/next":
             if "capabilities" not in query:
                 return 400, {"error": "capabilities is required"}
@@ -556,6 +592,26 @@ def multipart_parts(content_type: str, body: bytes) -> list:
             return []
         parts.append((name.group(1), filename.group(1) if filename else None, content))
     return parts
+
+
+class Listener:
+    """A TCP port on 127.0.0.1 that takes connections, as an env VM's ssh or Oracle port; closed, it refuses them."""
+
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(16)
+        self.port = self.socket.getsockname()[1]
+
+    def close(self) -> None:
+        self.socket.close()
+
+
+def refused_port() -> int:
+    """A port on 127.0.0.1 nothing listens on."""
+    listener = Listener()
+    listener.close()
+    return listener.port
 
 
 class FleetCase(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""What the pep-fleet plugin's MCP server, hook and git helpers share.
+"""What the pep-fleet plugin's MCP server, hooks, git helpers and shims share.
 
 The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
 
@@ -30,6 +30,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -348,6 +349,18 @@ def tailnet_login(status: dict) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
+def tagged_peers(status: dict, tag: str) -> list:
+    """(host name, IPv4 address) of each peer of a tailscale status that is online and carries the tag."""
+    found = []
+    for peer in (status.get("Peer") or {}).values():
+        if not (isinstance(peer, dict) and peer.get("Online") and tag in (peer.get("Tags") or [])):
+            continue
+        ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
+        if ipv4:
+            found.append((str(peer.get("HostName") or ipv4), ipv4))
+    return found
+
+
 def http(method: str, url: str, body: bytes | None = None, headers=None, timeout: float = REQUEST_SECONDS,
          proxies: bool = False):
     """(status, body) of an HTTP request: URLError when no connection is made, Dropped when the connection closes
@@ -408,14 +421,7 @@ def whoami_at(base: str):
 
 def discover(extra_path=()) -> str:
     """The broker's base URL: the peer online, tagged FLEET_TAG, whose broker port answers whoami first."""
-    status = tailscale_status(extra_path)
-    bases = []
-    for peer in (status.get("Peer") or {}).values():
-        if not (isinstance(peer, dict) and peer.get("Online") and FLEET_TAG in (peer.get("Tags") or [])):
-            continue
-        ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
-        if ipv4:
-            bases.append(f"http://{ipv4}:{BROKER_PORT}")
+    bases = [f"http://{ipv4}:{BROKER_PORT}" for _, ipv4 in tagged_peers(tailscale_status(extra_path), FLEET_TAG)]
     if not bases:
         raise FleetError(f"no peer tagged {FLEET_TAG} is online on the tailnet, so no broker can answer: is "
                          "Tailscale logged in with your company login?")
@@ -565,3 +571,54 @@ def _read_line(connection: socket.socket) -> bytes:
             break
         data += chunk
     return data
+
+
+# --- the shims of the checkout's own commands --------------------------------------------------------------------
+
+def common_dir(directory: str) -> str | None:
+    """The git directory the repository holding directory shares with its worktrees, symlinks resolved; None
+    outside git."""
+    result = run(["git", "rev-parse", "--git-common-dir"], cwd=directory, timeout=20)
+    return os.path.realpath(os.path.join(directory, result.stdout.strip())) if result.returncode == 0 else None
+
+
+def tree_command(relative: str, cwd: str) -> str:
+    """The path of a command in the vinculum tree, relative to its root: in the git top level of cwd when that holds
+    it and is the checkout or one of its worktrees, as a claim's worktree is, else in the worktree of the claim
+    DEPLOYMATE_ISSUE names, which the toolchain hook exports in a claim's sessions. Another repository's file of
+    that name never runs. FleetError with the reason when neither holds it."""
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, timeout=20)
+    path = os.path.join(top.stdout.strip(), relative)
+    if top.returncode == 0 and os.path.isfile(path):
+        here = common_dir(cwd)
+        if here is not None and here == common_dir(str(checkout_path())):
+            return path
+    issue = os.environ.get("DEPLOYMATE_ISSUE", "").strip()
+    if not issue:
+        raise FleetError(f"{cwd} is in no tree of the vinculum checkout that holds {relative}, and "
+                         "DEPLOYMATE_ISSUE names no claim")
+    record = read_claim(int(issue)) if re.fullmatch(r"[0-9]+", issue) else None
+    worktree = record.get("worktree") if record else None
+    if not isinstance(worktree, str):
+        raise FleetError(f"{cwd} is in no tree of the vinculum checkout that holds {relative}, and this machine "
+                         f"holds no claim on DEPLOYMATE_ISSUE={issue}")
+    path = os.path.join(worktree, relative)
+    if not os.path.isfile(path):
+        raise FleetError(f"the worktree of the claim on #{issue}, {worktree}, holds no {relative}")
+    return path
+
+
+def exec_tree_command(name: str, relative: str, argv) -> int:
+    """Replace this process with the tree's command (tree_command), given argv's arguments, this process's stdin and
+    environment, so its exit code is the caller's. Returns only when it cannot: 1 without the command, 126 when the
+    command does not start."""
+    try:
+        path = tree_command(relative, os.getcwd())
+    except (FleetError, OSError) as error:
+        print(f"{name}: the pep-fleet shim has no {relative} to run: {error}", file=sys.stderr)
+        return 1
+    try:
+        os.execv(path, [path, *argv[1:]])
+    except OSError as error:
+        print(f"{name}: {path} did not start: {error.strerror or error}", file=sys.stderr)
+    return 126

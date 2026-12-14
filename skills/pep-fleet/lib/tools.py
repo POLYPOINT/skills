@@ -6,11 +6,14 @@ runs) live in the broker and in the checkout's own skills; these tools only set 
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
 import shutil
+import socket
 import sys
+import tempfile
 import time
 import unicodedata
 import uuid
@@ -38,25 +41,39 @@ SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
 PROMPT = "Run task #{issue} with the `task` skill. Your claim session id is {session}."
+# The tag of the env VMs on the tailnet, and the ports a task reaches them on: ssh and Oracle.
+ENV_TAG = "tag:deploymate"
+ENV_PORTS = (22, 1521)
+REACH_SECONDS = 3  # the connect timeout of each port
+REACH_PEERS = 4  # the env VMs tried at most
+# The broker lists the donor's envs with one status call of up to a minute each, and a donor holds two at most.
+ENVS_SECONDS = 150
+# The reference checkouts a task may read, cloned beside the checkout; the checkout's note names their URLs.
+REFERENCE_REPOS = ("p2", "ansible")
+REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
+REFERENCE_ROW = re.compile(r"\|\s*`([^`|]+)`\s*\|\s*(\S+)\s*\|")
+PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
     {"name": "fleet_setup",
      "description": "Set this Mac up to take PEP fleet tasks: Homebrew, Tailscale, a Docker engine, gh, git-lfs, "
-                    "the vinculum checkout and mise. Checks each first and installs only what is missing; one line "
-                    "per step.",
+                    "the vinculum checkout, mise, and the reference repos p2 and ansible cloned with your own git "
+                    "login. Checks each first and installs only what is missing; one line per step.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "checkout": {"type": "string",
                       "description": "Where the vinculum checkout is or goes; default PEP_FLEET_CHECKOUT, else "
                                      "~/repos/vinculum."}}}},
     {"name": "fleet_health",
      "description": "Check this machine: tailnet login, broker, tool versions, the checkout's mise toolchain, "
-                    "Docker, free disk, checkout, read token. One PASS or FAIL line per check, then the capabilities "
-                    "it offers.",
+                    "Docker, the broker's env routes, reach to the env VMs, free disk, checkout, read token, "
+                    "reference repos. One PASS, FAIL or WARN line per check, then the capabilities it offers: docker, "
+                    "and deploymate once the env routes and the reach pass.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
      "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
-                    "the next free one, a named issue, or the next free one under a feature.",
+                    "the next free one for the capabilities fleet_health lists, a named issue, or the next free one "
+                    "under a feature.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The issue to take."},
          "feature": {"type": "integer", "minimum": 1,
@@ -226,6 +243,7 @@ class Fleet:
                 say("mise install", f"done in {target}")
         elif mise:
             say("mise install", "skipped: no checkout", True)
+        self._reference_repos(target if cloned else None, extra, say)
         if not failed:
             lines.append("Next: fleet_health.")
         return "\n".join(lines), failed
@@ -352,10 +370,31 @@ class Fleet:
         say("vinculum", f"cloned into {target}")
         return True
 
+    @staticmethod
+    def _reference_repos(checkout: Path | None, extra: tuple, say) -> None:
+        """The reference repos, cloned where missing from the URLs the checkout names. A clone that fails is a line
+        and fails no setup: only a task that reads the repo needs it."""
+        urls = reference_urls(checkout) if checkout else {}
+        for name in REFERENCE_REPOS:
+            target = reference_dir() / name
+            if (target / ".git").exists():
+                say(name, f"present at {target}")
+            elif checkout is None:
+                say(name, "not cloned: no vinculum checkout to read its clone URL from")
+            elif name not in urls:
+                say(name, f"not cloned: {checkout / REFERENCE_NOTE} names no clone URL for it")
+            else:
+                why = clone_reference(urls[name], target, extra)
+                say(name, f"not cloned: {why}" if why else f"cloned into {target}")
+
     # --- fleet_health ------------------------------------------------------------------------------------------
 
     def health(self) -> tuple:
-        rows = []
+        rows = []  # (PASS, FAIL or WARN, name, detail); a WARN fails no health
+
+        def add(name: str, passed: bool, detail: str) -> None:
+            rows.append((PASS if passed else FAIL, name, detail))
+
         whoami, why = None, None
         try:
             whoami = pepfleet.request("GET", "/v1/donor/whoami")
@@ -363,24 +402,34 @@ class Fleet:
         except FleetError as error:
             why = str(error)
             broker = (False, why)
-        rows.append(("tailnet", *self._tailnet(whoami, why)))
-        rows.append(("broker", *broker))
+        add("tailnet", *self._tailnet(whoami, why))
+        add("broker", *broker)
         checkout = pepfleet.checkout_path()
-        rows.append(("versions", *self._versions(checkout)))
-        rows.append(("toolchain", *self._toolchain(checkout)))
+        add("versions", *self._versions(checkout))
+        add("toolchain", *self._toolchain(checkout))
         docker = docker_answers()
-        rows.append(("docker", docker, "docker info answers" if docker else "docker info does not answer: start "
-                     "your Docker engine, or run fleet_setup"))
-        rows.append(("disk", *self._disk()))
-        rows.append(("checkout", *self._clean(checkout)))
+        add("docker", docker, "docker info answers" if docker else "docker info does not answer: start your Docker "
+            "engine, or run fleet_setup")
+        deploymate = deploymate_rows()
+        for row in deploymate:
+            add(*row)
+        add("disk", *self._disk())
+        add("checkout", *self._clean(checkout))
         try:
             token = self.store.get("github")
-            rows.append(("token", True, f"a read token for {token.get('repository')} mints"))
+            add("token", True, f"a read token for {token.get('repository')} mints")
         except FleetError as error:
-            rows.append(("token", False, str(error)))
-        lines = [f"{'PASS' if passed else 'FAIL'} {name}: {detail}" for name, passed, detail in rows]
-        lines.append("capabilities: " + ("docker" if docker else "none") + " (deploymate is not offered yet)")
-        return "\n".join(lines), not all(passed for _, passed, _ in rows)
+            add("token", False, str(error))
+        repos = reference_dir()
+        missing = [name for name in REFERENCE_REPOS if not (repos / name / ".git").exists()]
+        if missing:
+            rows.append((WARN, "reference repos", f"{' and '.join(missing)} missing in {repos}: run fleet_setup, "
+                         "which clones them with your own git login; a task that needs one hands back at that step"))
+        else:
+            add("reference repos", True, f"{' and '.join(REFERENCE_REPOS)} in {repos}")
+        lines = [f"{state} {name}: {detail}" for state, name, detail in rows]
+        lines.append("capabilities: " + (", ".join(capabilities(docker, deploymate)) or "none"))
+        return "\n".join(lines), any(state == FAIL for state, _, _ in rows)
 
     def _tailnet(self, whoami: dict | None, why: str | None) -> tuple:
         try:
@@ -514,9 +563,8 @@ class Fleet:
         named = issue is not None or feature is not None
         title = url = None
         if issue is None:
-            capabilities = ["docker"] if docker_answers() else []
-            task = pepfleet.request("GET", "/v1/donor/next",
-                                    {"capabilities": ",".join(capabilities), "feature": feature})
+            offered = capabilities(docker_answers(), deploymate_rows())
+            task = pepfleet.request("GET", "/v1/donor/next", {"capabilities": ",".join(offered), "feature": feature})
             issue, title, url = task.get("issue"), task.get("title"), task.get("url")
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
@@ -780,6 +828,111 @@ def mise_failure(result) -> str:
 
 def docker_answers(extra_path=()) -> bool:
     return run(["docker", "info"], timeout=30, extra_path=extra_path or brew_bins()).returncode == 0
+
+
+def capabilities(docker: bool, deploymate: list) -> list:
+    """What the machine offers the broker's next: docker while docker info answers, deploymate while every row of
+    deploymate_rows passes."""
+    offered = ["docker"] if docker else []
+    if all(passed for _, passed, _ in deploymate):
+        offered.append("deploymate")
+    return offered
+
+
+def deploymate_rows() -> list:
+    """The health rows (name, passed, detail) a DeployMate task needs to pass: the broker's env routes answer, and an
+    env VM on the tailnet answers on ENV_PORTS."""
+    try:
+        pepfleet.request("GET", "/v1/donor/envs", timeout=ENVS_SECONDS)
+        envs = (True, "GET /v1/donor/envs answers")
+    except FleetError as error:  # 503 from a broker without its DeployMate CLI
+        envs = (False, f"GET /v1/donor/envs: {error}")
+    return [("envs", *envs), ("env reach", *env_reach())]
+
+
+def env_reach() -> tuple:
+    """(passed, detail): an env VM online on the tailnet answers TCP on each of ENV_PORTS, REACH_PEERS of them tried at
+    most, all at once. No env VM online passes, so a machine takes its first DeployMate task before any env exists."""
+    try:
+        status = pepfleet.tailscale_status()
+    except FleetError as error:
+        return False, str(error)
+    if status.get("BackendState") != "Running":  # a stopped client lists no peer online
+        return False, f"Tailscale is {status.get('BackendState') or 'not running'}, so no env VM is in reach"
+    peers = pepfleet.tagged_peers(status, ENV_TAG)
+    if not peers:
+        return True, f"no {ENV_TAG} peer is online, so there is no env VM to reach yet"
+    ports = " and ".join(str(port) for port in ENV_PORTS)
+    tried = peers[:REACH_PEERS]
+    probes = [(ipv4, port) for _, ipv4 in tried for port in ENV_PORTS]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
+        answers = dict(zip(probes, pool.map(lambda probe: tcp_refusal(*probe), probes)))
+    failures = []
+    for name, ipv4 in tried:
+        refused = [f"{port} {answers[(ipv4, port)]}" for port in ENV_PORTS if answers[(ipv4, port)]]
+        if not refused:
+            return True, f"{name} ({ipv4}) answers on {ports}"
+        failures.append(f"{name} ({ipv4}): {', '.join(refused)}")
+    of = f", of {len(peers)} online," if len(peers) > len(tried) else ""
+    return False, (f"none of the {len(tried)} {ENV_TAG} peers tried{of} answers on both {ports}: "
+                   + "; ".join(failures))
+
+
+def tcp_refusal(host: str, port: int) -> str | None:
+    """None when host takes a TCP connection on port within REACH_SECONDS, else why not."""
+    try:
+        with socket.create_connection((host, port), timeout=REACH_SECONDS):
+            return None
+    except OSError as error:
+        return error.strerror or str(error) or type(error).__name__
+
+
+def reference_dir() -> Path:
+    """Where the reference checkouts live, the directory the checkout's own tools read them from."""
+    return Path.home() / "repos"
+
+
+def reference_urls(checkout: Path) -> dict:
+    """{repo: clone URL} of the rows of the "Clone URLs" table in the checkout's REFERENCE_NOTE; {} without it."""
+    try:
+        text = (checkout / REFERENCE_NOTE).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    urls, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line.strip() == "## Clone URLs"
+        elif inside:
+            row = REFERENCE_ROW.fullmatch(line.strip())
+            if row:
+                urls[row[1].strip()] = row[2]
+    return urls
+
+
+def clone_reference(url: str, target: Path, extra_path: tuple) -> str | None:
+    """Clone a reference repo with the machine's own git credentials, never prompting: None, or why it failed. The
+    clone is made beside the target and moved there once whole, so one the timeout stops leaves nothing that looks
+    present. Each clone has a staging directory of its own, so a setup that runs at the same time keeps its own."""
+    try:
+        if target.exists() and (not target.is_dir() or any(target.iterdir())):
+            return f"{target} exists and is no git checkout"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.pep-fleet-clone-", dir=str(target.parent)))
+    except OSError as error:
+        return f"no clone in {target.parent}: {error.strerror or error}"
+    result = run(["git", "clone", "--filter=blob:none", "--", url, str(temp)], cwd=str(target.parent),
+                 timeout=CLONE_SECONDS, extra_path=extra_path)
+    if result.returncode:
+        shutil.rmtree(temp, ignore_errors=True)
+        # git's reason is its first fatal line; the lines after it are advice.
+        fatal = next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
+        return f"git clone exited {result.returncode}: {fatal}" if fatal else failure(result)
+    try:
+        os.replace(temp, target)
+    except OSError as error:
+        shutil.rmtree(temp, ignore_errors=True)
+        return f"cloned, but not moved to {target}: {error.strerror or error}"
+    return None
 
 
 def tool_version(name: str) -> str | None:
