@@ -333,7 +333,8 @@ class FakeBroker:
 
     bases names an issue's base branch, main otherwise; omit names the fields a claim answer leaves out, as an older
     broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
-    connection; drop_push closes a push's connection without an answer."""
+    connection; drop_push closes a push's connection without an answer. A donor route refuses a request without the
+    donor marker, as lend-broker does."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -405,7 +406,8 @@ class FakeBroker:
         length = int(handler.headers.get("Content-Length") or 0)
         entry = {"method": method, "path": parsed.path, "query": query, "length": length,
                  "authorization": handler.headers.get("Authorization"),
-                 "content_type": handler.headers.get("Content-Type")}
+                 "content_type": handler.headers.get("Content-Type"),
+                 "marker": handler.headers.get_all("X-Fleet-Donor")}
         with self.lock:
             self.requests.append(entry)
         if (method, parsed.path) in self.hold:
@@ -416,6 +418,9 @@ class FakeBroker:
             return
         body = handler.rfile.read(length) if length else b""
         entry["body"] = body
+        if parsed.path.startswith("/v1/donor/") and entry["marker"] != ["1"]:
+            self.answer(handler, 403, {"error": "the request carries no X-Fleet-Donor: 1"})
+            return
         status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
         self.answer(handler, status, answer)
 

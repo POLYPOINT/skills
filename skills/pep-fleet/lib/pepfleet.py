@@ -42,6 +42,9 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 BIN = PLUGIN_ROOT / "bin"
 
 BROKER_PORT = 8431
+# Every donor route of the broker refuses a request without this header, which a web page's simple request cannot
+# carry, so a page open on this Mac cannot act as you.
+DONOR_MARKER = {"X-Fleet-Donor": "1"}
 FLEET_TAG = "tag:fleet"
 PROBE_SECONDS = 3
 REQUEST_SECONDS = 60
@@ -408,7 +411,7 @@ def json_or_none(raw: bytes):
 def whoami_at(base: str):
     """The whoami answer of the broker at base, or an error dict when something answered but not as the broker."""
     try:
-        status, raw = http("GET", base + "/v1/donor/whoami", timeout=PROBE_SECONDS)
+        status, raw = http("GET", base + "/v1/donor/whoami", headers=DONOR_MARKER, timeout=PROBE_SECONDS)
     except (OSError, ValueError):
         return None
     answer = json_or_none(raw)
@@ -473,7 +476,7 @@ def request(method: str, path: str, query=None, body: bytes | None = None, conte
     """The broker's JSON answer to a donor route. BrokerError for an answer outside 2xx, FleetError when no broker
     answers. A URL from an earlier search that no longer connects is searched for once more."""
     query = {key: value for key, value in (query or {}).items() if value is not None}
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", **DONOR_MARKER}
     if content_type:
         headers["Content-Type"] = content_type
     for attempt in (0, 1):
