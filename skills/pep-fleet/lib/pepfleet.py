@@ -45,6 +45,8 @@ BROKER_PORT = 8431
 FLEET_TAG = "tag:fleet"
 PROBE_SECONDS = 3
 REQUEST_SECONDS = 60
+# A claim release: the broker deletes the claim's DeployMate envs before it answers, which can take 300 s.
+RELEASE_SECONDS = 300
 TOKEN_SECONDS = 90
 # The CLI inside the macOS app, for a machine whose PATH has no tailscale.
 TAILSCALE_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
