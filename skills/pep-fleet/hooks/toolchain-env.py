@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SessionStart hook: the toolchain the checkout pins, active in the session's Bash commands, and in a claim's
-worktree the deploymate CLI's broker mode.
+worktree the deploymate CLI's broker mode and the donor's own reference checkouts.
 
 When the session starts in the vinculum checkout or in the worktree of a claim this machine holds, the hook asks
 mise there for the toolchain and appends export lines to $CLAUDE_ENV_FILE, which Claude Code sources before each
@@ -11,7 +11,8 @@ shorter than the one the Bash commands get. A line the file holds already is not
 In a claim's worktree, found as the gh shim finds it, after `git worktree move` too (pepfleet.claim_at), it first
 exports what the deploymate CLI's broker mode reads: DEPLOYMATE_BROKER_URL, the broker; DEPLOYMATE_ISSUE, the
 claim's issue; DEPLOYMATE_SSH_KEY, the claim's private key, whose .pub half the CLI sends on create;
-DEPLOYMATE_SESSION, the claim's session. The checkout gets none of them.
+DEPLOYMATE_SESSION, the claim's session. Then REFERENCE_REPO_<NAME> for each reference checkout of the donor's own
+that fleet_setup recorded, which the checkout's tools read in place of ~/repos/<repo>. The checkout gets none of them.
 
 Anywhere else the hook does nothing. It never blocks the session: a failure is one line on stderr, and it exits 0.
 Finding the broker searches the tailnet only when no search found it before, as fleet_take_task's did; that search,
@@ -58,6 +59,21 @@ def broker_mode(record: dict) -> tuple:
         lines.append(f"export DEPLOYMATE_BROKER_URL={shlex.quote(pepfleet.broker_url())}")
     except pepfleet.FleetError as error:
         missing.append(f"no broker, so DEPLOYMATE_BROKER_URL is not set: {error}")
+    return lines, missing
+
+
+def references() -> tuple:
+    """(an export line of REFERENCE_REPO_<NAME> for each reference checkout fleet_setup recorded, the reason for each
+    it leaves out). One no longer a git checkout is left out, by the test the checkout's tools apply: with the
+    variable unset they read ~/repos/<repo>, with it naming no checkout they stop."""
+    lines, missing = [], []
+    for name, path in sorted(tools.recorded_references().items()):
+        variable = tools.reference_variable(name)
+        if os.path.exists(os.path.join(path, ".git")):
+            lines.append(f"export {variable}={shlex.quote(path)}")
+        else:
+            missing.append(f"{path}, the {name} checkout fleet_setup recorded, is no git checkout, so {variable} is "
+                           f"not set: {tools.FORGET}")
     return lines, missing
 
 
@@ -111,8 +127,9 @@ def main(stream) -> None:
     claim = pepfleet.read_claim(issue) if issue is not None else None
     if claim is not None:
         lines, missing = broker_mode(claim)
-        problems.extend(missing)
-        append(env_file, lines)
+        checkouts, stale = references()
+        problems.extend(missing + stale)
+        append(env_file, lines + checkouts)
     root = fleet_root(cwd, pepfleet.claim_for(cwd))
     if root is not None and os.path.isdir(root):
         try:

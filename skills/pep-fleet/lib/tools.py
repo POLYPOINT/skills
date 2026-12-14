@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -48,27 +49,51 @@ REACH_SECONDS = 3  # the connect timeout of each port
 REACH_PEERS = 4  # the env VMs tried at most
 # The broker lists the donor's envs with one status call of up to a minute each, and a donor holds two at most.
 ENVS_SECONDS = 150
-# The reference checkouts a task may read, cloned beside the checkout; the checkout's note names their URLs.
+# The reference checkouts a task may read, cloned beside the checkout unless the donor names their own; the
+# checkout's note names their URLs.
 REFERENCE_REPOS = ("p2", "ansible")
 REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
 REFERENCE_ROW = re.compile(r"\|\s*`([^`|]+)`\s*\|\s*(\S+)\s*\|")
+# The donor's own checkouts are only read: no git call on them takes the index lock to refresh it.
+READ_ONLY = {"GIT_OPTIONAL_LOCKS": "0"}
+FORGET = 'give fleet_setup its path in references again, or "" to forget it'
+# Azure DevOps names a repository by organisation, project and name, over HTTPS and SSH and on its old
+# visualstudio.com hosts, which older clones still carry. A URL without the project names the project of the
+# repository's own name.
+_ADO_SSH_HOST = r"(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com)"
+ADO_URLS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"https?://(?:[^@/]*@)?dev\.azure\.com/(?P<org>[^/]+)/(?:(?P<project>[^/]+)/)?_git/(?P<repo>[^/]+)",
+    r"https?://(?:[^@/]*@)?(?P<org>[^./@]+)\.visualstudio\.com/(?:DefaultCollection/)?(?:(?P<project>[^/]+)/)?_git/"
+    r"(?P<repo>[^/]+)",
+    rf"(?:ssh://[^@/]+@{_ADO_SSH_HOST}(?::\d+)?/|[^@/:]+@{_ADO_SSH_HOST}:)v3/(?P<org>[^/]+)/(?P<project>[^/]+)/"
+    r"(?P<repo>[^/]+)",
+))
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
     {"name": "fleet_setup",
      "description": "Set this Mac up to take PEP fleet tasks: Homebrew, Tailscale, a Docker engine, gh, git-lfs, "
-                    "the vinculum checkout, mise, and the reference repos p2 and ansible cloned with your own git "
-                    "login. Checks each first and installs only what is missing; one line per step.",
+                    "the vinculum checkout, mise, and the reference repos p2 and ansible: your own checkouts where "
+                    "references names them, else clones in ~/repos made with your own git login. Checks each first "
+                    "and installs only what is missing; one line per step.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "checkout": {"type": "string",
                       "description": "Where the vinculum checkout is or goes; default PEP_FLEET_CHECKOUT, else "
-                                     "~/repos/vinculum."}}}},
+                                     "~/repos/vinculum."},
+         "references": {"type": "object", "additionalProperties": {"type": "string"},
+                        "description": "Your own checkouts of reference repos by repo name, as {\"p2\": \"~/src/p2\", "
+                                       "\"ansible\": \"~/src/ansible\"}: each the top level of a git checkout whose "
+                                       "origin is the repo's clone URL in the vinculum checkout's Reference Repos "
+                                       "note. Setup records them, clones nothing for them and never changes them; a "
+                                       "claim's sessions get each as REFERENCE_REPO_<NAME>. \"\" forgets a recorded "
+                                       "one; paths given before stay recorded."}}}},
     {"name": "fleet_health",
      "description": "Check this machine: tailnet login, broker, tool versions, the checkout's mise toolchain, "
                     "Docker, the broker's env routes, reach to the env VMs, free disk, checkout, read token, "
-                    "reference repos. One PASS, FAIL or WARN line per check, then the capabilities it offers: docker, "
-                    "and deploymate once the env routes and the reach pass.",
+                    "reference repos (your own checkouts setup recorded, else ~/repos). One PASS, FAIL or WARN line "
+                    "per check, then the capabilities it offers: docker, and deploymate once the env routes and the "
+                    "reach pass.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
      "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
@@ -159,9 +184,9 @@ def brew_bins() -> tuple:
     return tuple(os.path.dirname(path) for path in BREW_PATHS if os.path.isdir(os.path.dirname(path)))
 
 
-def git(directory: Path, *args: str, timeout: float = GIT_SECONDS, check: bool = True):
+def git(directory: Path, *args: str, timeout: float = GIT_SECONDS, check: bool = True, extra_env=None):
     """git in directory, with git-lfs found where Homebrew put it."""
-    result = run(["git", "-C", str(directory), *args], timeout=timeout, extra_path=brew_bins())
+    result = run(["git", "-C", str(directory), *args], timeout=timeout, extra_path=brew_bins(), extra_env=extra_env)
     if check and result.returncode:
         raise FleetError(failure(result))
     return result
@@ -190,7 +215,11 @@ class Fleet:
                 checkout = arguments.get("checkout")
                 if checkout is not None and not (isinstance(checkout, str) and checkout.strip()):
                     raise FleetError("checkout is a path")
-                return self.setup(checkout)
+                references = arguments.get("references")
+                if references is not None and not (isinstance(references, dict) and all(
+                        isinstance(name, str) and isinstance(path, str) for name, path in references.items())):
+                    raise FleetError('references maps repo names to checkout paths, as {"p2": "~/src/p2"}')
+                return self.setup(checkout, references)
             if name == "fleet_health":
                 return self.health()
             if name == "fleet_take_task":
@@ -205,7 +234,7 @@ class Fleet:
 
     # --- fleet_setup -------------------------------------------------------------------------------------------
 
-    def setup(self, checkout: str | None = None) -> tuple:
+    def setup(self, checkout: str | None = None, references: dict | None = None) -> tuple:
         if self.platform != "darwin":
             return (f"fleet_setup supports macOS only, and this machine runs {self.platform}. Install Tailscale, a "
                     "Docker engine, gh, git-lfs and mise yourself, then run fleet_health."), True
@@ -243,7 +272,7 @@ class Fleet:
                 say("mise install", f"done in {target}")
         elif mise:
             say("mise install", "skipped: no checkout", True)
-        self._reference_repos(target if cloned else None, extra, say)
+        self._reference_repos(target if cloned else None, extra, say, references or {})
         if not failed:
             lines.append("Next: fleet_health.")
         return "\n".join(lines), failed
@@ -371,21 +400,57 @@ class Fleet:
         return True
 
     @staticmethod
-    def _reference_repos(checkout: Path | None, extra: tuple, say) -> None:
-        """The reference repos, cloned where missing from the URLs the checkout names. A clone that fails is a line
-        and fails no setup: only a task that reads the repo needs it."""
+    def _reference_repos(checkout: Path | None, extra: tuple, say, given: dict) -> None:
+        """The reference repos: the donor's own checkouts, given or recorded before, checked against the clone URLs
+        the checkout names and recorded; REFERENCE_REPOS cloned into ~/repos where neither names one. A refused path
+        is neither recorded nor cloned, and a recorded one never cloned. A problem is a line and fails no setup: only
+        a task that reads the repo needs it."""
         urls = reference_urls(checkout) if checkout else {}
-        for name in REFERENCE_REPOS:
-            target = reference_dir() / name
-            if (target / ".git").exists():
-                say(name, f"present at {target}")
-            elif checkout is None:
-                say(name, "not cloned: no vinculum checkout to read its clone URL from")
-            elif name not in urls:
-                say(name, f"not cloned: {checkout / REFERENCE_NOTE} names no clone URL for it")
+        recorded = recorded_references()
+        kept = dict(recorded)
+        for name in [*REFERENCE_REPOS, *sorted((set(given) | set(recorded)) - set(REFERENCE_REPOS))]:
+            path = given.get(name)
+            unknown = ("no vinculum checkout to read its clone URL from" if checkout is None else None if name in urls
+                       else f"{checkout / REFERENCE_NOTE} names no clone URL for it")
+            if path:
+                top, why = (None, unknown) if unknown else own_checkout(path, urls[name])
+                if top:
+                    kept[name] = top
+                    say(name, f"uses {top}")
+                else:
+                    say(name, f"not recorded: {why}"
+                        + (f"; the recorded {recorded[name]} stays" if name in recorded else ""))
+                continue
+            if path is None and name in recorded:
+                if unknown:
+                    say(name, f"recorded {recorded[name]}, not checked: {unknown}")
+                else:
+                    top, why = own_checkout(recorded[name], urls[name])
+                    say(name, f"uses {top}" if top else f"recorded {recorded[name]}, but {why}: {FORGET}")
+                continue
+            forgot = None
+            if path == "":
+                forgot = f"forgot {kept.pop(name)}" if name in kept else "no checkout was recorded to forget"
+            if name in REFERENCE_REPOS:
+                found = Fleet._in_repos(name, checkout, urls, extra)
+                say(name, f"{forgot}; {found}" if forgot else found)
             else:
-                why = clone_reference(urls[name], target, extra)
-                say(name, f"not cloned: {why}" if why else f"cloned into {target}")
+                say(name, forgot)
+        if kept != recorded:
+            pepfleet.save_config(references=kept)
+
+    @staticmethod
+    def _in_repos(name: str, checkout: Path | None, urls: dict, extra: tuple) -> str:
+        """A reference repo in ~/repos, cloned there when missing from the URL the checkout names."""
+        target = reference_dir() / name
+        if (target / ".git").exists():
+            return f"present at {target}"
+        if checkout is None:
+            return "not cloned: no vinculum checkout to read its clone URL from"
+        if name not in urls:
+            return f"not cloned: {checkout / REFERENCE_NOTE} names no clone URL for it"
+        why = clone_reference(urls[name], target, extra)
+        return f"not cloned: {why}" if why else f"cloned into {target}"
 
     # --- fleet_health ------------------------------------------------------------------------------------------
 
@@ -420,13 +485,7 @@ class Fleet:
             add("token", True, f"a read token for {token.get('repository')} mints")
         except FleetError as error:
             add("token", False, str(error))
-        repos = reference_dir()
-        missing = [name for name in REFERENCE_REPOS if not (repos / name / ".git").exists()]
-        if missing:
-            rows.append((WARN, "reference repos", f"{' and '.join(missing)} missing in {repos}: run fleet_setup, "
-                         "which clones them with your own git login; a task that needs one hands back at that step"))
-        else:
-            add("reference repos", True, f"{' and '.join(REFERENCE_REPOS)} in {repos}")
+        rows.append(self._references())
         lines = [f"{state} {name}: {detail}" for state, name, detail in rows]
         lines.append("capabilities: " + (", ".join(capabilities(docker, deploymate)) or "none"))
         return "\n".join(lines), any(state == FAIL for state, _, _ in rows)
@@ -512,6 +571,29 @@ class Fleet:
         if not pinned:
             return False, f"{checkout} pins no tool for mise: pull main there, then run fleet_setup"
         return True, ", ".join(pinned) + " as the checkout pins"
+
+    @staticmethod
+    def _references() -> tuple:
+        """The reference repos row: each recorded checkout that still is a git checkout, which the toolchain hook
+        names to a claim's sessions, else REFERENCE_REPOS in ~/repos, where the checkout's tools look without one. A
+        WARN, as only a task that reads the repo needs it."""
+        repos, recorded = reference_dir(), recorded_references()
+        found, home, problems, missing = [], [], [], []
+        for name in [*REFERENCE_REPOS, *sorted(set(recorded) - set(REFERENCE_REPOS))]:
+            path = recorded.get(name)
+            if path is not None:
+                if (Path(path) / ".git").exists():
+                    found.append(f"{name} at {path}")
+                    continue
+                problems.append(f"the recorded {name} checkout {path} is no git checkout: {FORGET}")
+            if name in REFERENCE_REPOS:
+                (home if (repos / name / ".git").exists() else missing).append(name)
+        parts = found + ([f"{' and '.join(home)} in {repos}"] if home else []) + problems
+        if missing:
+            parts.append(f"{' and '.join(missing)} missing in {repos}: run fleet_setup, which clones them with your "
+                         "own git login, or give it your own checkouts in references; a task that needs one hands "
+                         "back at that step")
+        return PASS if not (problems or missing) else WARN, "reference repos", "; ".join(parts)
 
     @staticmethod
     def _disk() -> tuple:
@@ -907,6 +989,91 @@ def reference_urls(checkout: Path) -> dict:
             if row:
                 urls[row[1].strip()] = row[2]
     return urls
+
+
+def reference_variable(name: str) -> str:
+    """The variable that names the donor's own checkout of a reference repo to the checkout's tools: the name
+    upper-cased with - as _, REFERENCE_REPO_PP_SERVICES; any other character a shell name cannot hold is _ too."""
+    return "REFERENCE_REPO_" + re.sub(r"[^A-Z0-9_]", "_", name.upper())
+
+
+def recorded_references() -> dict:
+    """{repo: absolute path} of the donor's own reference checkouts fleet_setup recorded."""
+    recorded = pepfleet.config().get("references")
+    if not isinstance(recorded, dict):
+        return {}
+    return {name: path for name, path in recorded.items()
+            if isinstance(name, str) and isinstance(path, str) and os.path.isabs(path)}
+
+
+def own_checkout(given: str, url: str) -> tuple:
+    """(the resolved top level of the git working tree the path given names, None) when its origin is the repository
+    url names, else (None, why not). Only reads the checkout."""
+    path = os.path.expanduser(given)
+    if not os.path.isabs(path):
+        return None, f"{given} is a relative path: give an absolute one, or one that starts with ~"
+    if not os.path.isdir(path):
+        return None, f"{path} is no directory"
+    result = git(Path(path), "rev-parse", "--show-toplevel", check=False, timeout=60, extra_env=READ_ONLY)
+    if result.returncode:
+        fatal = next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
+        return None, f"{path} is no git checkout: {fatal or failure(result)}"
+    top = os.path.realpath(result.stdout.strip())
+    if os.path.realpath(path) != top:
+        return None, f"{path} is inside the checkout {top}, not its top level: give {top}"
+    # get-url, not the config value: with url.<base>.insteadOf applied, it is the URL git fetches from.
+    result = git(Path(top), "remote", "get-url", "origin", check=False, timeout=60, extra_env=READ_ONLY)
+    origin = result.stdout.strip()
+    if result.returncode or not origin:
+        return None, f"{top} has no remote origin, so it is no clone of {url}"
+    if not same_repository(origin, url):
+        return None, f"{top} is a clone of {without_password(origin)}, not {url}"
+    return top, None
+
+
+def ado_repository(url: str) -> tuple | None:
+    """(organisation, project, repository) of an Azure DevOps URL, lower case and percent-decoded; None for another
+    URL."""
+    bare = _bare(url)
+    for pattern in ADO_URLS:
+        found = pattern.fullmatch(bare)
+        if found:
+            org, project, repo = (urllib.parse.unquote(part or "").lower()
+                                  for part in found.group("org", "project", "repo"))
+            return org, project or repo, repo
+    return None
+
+
+def same_repository(origin: str, url: str) -> bool:
+    """Whether two clone URLs name one repository: on Azure DevOps by organisation, project and name, whatever the
+    URL's form; elsewhere by host and path without scheme, login or .git, ignoring case."""
+    ado = ado_repository(origin), ado_repository(url)
+    if ado != (None, None):
+        return ado[0] == ado[1]
+    return _host_path(origin) == _host_path(url)
+
+
+def _bare(url: str) -> str:
+    """The URL without surrounding blanks, a trailing / or .git."""
+    bare = url.strip().rstrip("/")
+    return (bare[:-len(".git")] if bare.lower().endswith(".git") else bare).rstrip("/")
+
+
+def _host_path(url: str) -> str:
+    bare = _bare(url)
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", bare)
+    if scheme:
+        bare = bare[scheme.end():]
+    else:
+        scp = re.fullmatch(r"(?:[^@/:]+@)?([^/:]+):(.*)", bare)  # git's [user@]host:path
+        if scp:
+            bare = f"{scp[1]}/{scp[2]}"
+    return urllib.parse.unquote(re.sub(r"^[^@/]*@", "", bare)).lower()
+
+
+def without_password(url: str) -> str:
+    """The URL with no password after its login, for a line the developer's transcript keeps."""
+    return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://[^/@:]*):[^/@]*@", r"\1@", url.strip())
 
 
 def clone_reference(url: str, target: Path, extra_path: tuple) -> str | None:

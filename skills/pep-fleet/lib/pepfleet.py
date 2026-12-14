@@ -3,7 +3,8 @@
 The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
 
     broker                  the broker's base URL, as found last
-    config.json             the checkout fleet_setup cloned or found
+    config.json             the checkout fleet_setup cloned or found, and the donor's own reference checkouts it
+                            recorded, {repo: path} under references
     claims/<n>.json         a claim this machine holds: issue, branch, worktree, key, checkout, taken_at,
                             claimed_at, the claim's session and its base branch
     claims/<n>.renew        its mtime is when the hook renews the claim next

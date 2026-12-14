@@ -2,6 +2,7 @@
 
 import http.server
 import os
+import shutil
 import subprocess
 import threading
 import unittest
@@ -184,6 +185,14 @@ class SetupTest(FleetCase):
         self.assertIn(f"vinculum: cloned into {elsewhere}", lines)
         self.assertEqual(pepfleet.config()["checkout"], str(elsewhere))
 
+    def test_references_that_are_no_map_of_repo_names_to_paths_are_refused(self):
+        for references in (["p2"], {"p2": 2}, "~/src/p2"):
+            with self.subTest(references=references):
+                text, failed = self.fleet.call("fleet_setup", {"references": references})
+                self.assertTrue(failed)
+                self.assertEqual(text, 'references maps repo names to checkout paths, as {"p2": "~/src/p2"}')
+        self.assertEqual(self.box.calls(), [])
+
     def test_setup_is_for_macos(self):
         text, failed = tools.Fleet(self.store, platform="linux").call("fleet_setup", {})
         self.assertTrue(failed)
@@ -220,14 +229,25 @@ class ReferenceReposTest(FleetCase):
         self.box.clone()
         self.repos = Path(os.environ["HOME"]) / "repos"
 
-    def setup_lines(self):
-        text, failed = self.fleet.call("fleet_setup", {})
+    def setup_lines(self, **arguments):
+        text, failed = self.fleet.call("fleet_setup", arguments)
         self.assertFalse(failed, text)
         self.assertEqual(text.splitlines()[-1], "Next: fleet_health.")
         return {line.split(":", 1)[0]: line for line in self.lines(text)}
 
-    def clones(self):
-        return [call for call in self.box.calls() if call[0] == "git" and call[1:2] == ["clone"]]
+    def own(self, name: str, origin: str) -> Path:
+        """The developer's own checkout of a reference repo, outside ~/repos, whose origin is the URL given."""
+        path = self.box.root / "own" / name
+        path.mkdir(parents=True)
+        self.box.git("init", "-q", cwd=path)
+        self.box.git("remote", "add", "origin", origin, cwd=path)
+        return path
+
+    @staticmethod
+    def snapshot(path: Path) -> dict:
+        """Each directory and file under path with its size and mtime: a lock file made and removed changes its
+        directory's mtime."""
+        return {str(entry): (entry.lstat().st_size, entry.lstat().st_mtime_ns) for entry in [path, *path.rglob("*")]}
 
     def test_missing_reference_repos_are_cloned_from_the_checkouts_urls_without_blobs_or_the_plugins_helper(self):
         p2, ansible = self.box.reference_origin("p2"), self.box.reference_origin("ansible")
@@ -293,6 +313,133 @@ class ReferenceReposTest(FleetCase):
         for name in ("p2", "ansible"):
             self.assertEqual(lines[name], f"{name}: not cloned: no clone in {self.repos}: File exists")
 
+    def test_given_checkouts_are_recorded_and_nothing_is_cloned_or_changed(self):
+        p2_origin, ansible_origin = self.box.reference_origin("p2"), self.box.reference_origin("ansible")
+        self.box.reference_note({"p2": f"file://{p2_origin}", "ansible": f"file://{ansible_origin}"})
+        p2 = self.own("p2", f"file://{p2_origin}")
+        # ansible: a linked worktree of the developer's clone, whose origin is the same repo by its path, given under ~.
+        clone = self.own("ansible", f"{ansible_origin}/")
+        self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        home = Path(os.environ["HOME"])
+        self.box.git("worktree", "add", "-q", str(home / "src" / "ansible"), cwd=clone)
+        before = {path: self.snapshot(path) for path in (p2, clone, home / "src" / "ansible")}
+        lines = self.setup_lines(references={"p2": str(p2), "ansible": "~/src/ansible"})
+        self.assertEqual(lines["p2"], f"p2: uses {p2}")
+        self.assertEqual(lines["ansible"], f"ansible: uses {home / 'src' / 'ansible'}")
+        recorded = {"p2": str(p2), "ansible": str(home / "src" / "ansible")}
+        self.assertEqual(pepfleet.config()["references"], recorded)
+        # A later setup checks them again and clones nothing while they are recorded.
+        again = self.setup_lines()
+        self.assertEqual((again["p2"], again["ansible"]), (lines["p2"], lines["ansible"]))
+        self.assertEqual(pepfleet.config()["references"], recorded)
+        self.assertFalse(self.repos.exists())
+        self.assertEqual({path: self.snapshot(path) for path in before}, before)
+
+    def test_paths_given_later_merge_with_the_recorded_ones_for_any_repo_the_note_names(self):
+        p2_origin, pdx_origin = self.box.reference_origin("p2"), self.box.reference_origin("pdx")
+        ansible_origin = self.box.reference_origin("ansible")
+        self.box.reference_note({"p2": f"file://{p2_origin}", "ansible": f"file://{ansible_origin}",
+                                 "pdx": f"file://{pdx_origin}"})
+        p2, pdx = self.own("p2", f"file://{p2_origin}"), self.own("pdx", f"file://{pdx_origin}")
+        first = self.setup_lines(references={"p2": str(p2)})
+        self.assertEqual(first["ansible"], f"ansible: cloned into {self.repos / 'ansible'}")
+        lines = self.setup_lines(references={"pdx": str(pdx)})
+        self.assertEqual([lines["p2"], lines["pdx"]], [f"p2: uses {p2}", f"pdx: uses {pdx}"])
+        self.assertEqual(pepfleet.config()["references"], {"p2": str(p2), "pdx": str(pdx)})
+        self.assertEqual(sorted(path.name for path in self.repos.iterdir()), ["ansible"])
+
+    def test_a_path_that_is_no_git_checkout_or_a_clone_of_another_repo_is_refused_neither_recorded_nor_cloned(self):
+        p2_origin, ansible_origin = self.box.reference_origin("p2"), self.box.reference_origin("ansible")
+        self.box.reference_note({"p2": f"file://{p2_origin}", "ansible": f"file://{ansible_origin}"})
+        plain = self.box.root / "own" / "p2"
+        plain.mkdir(parents=True)
+        (plain / "notes.txt").write_text("mine\n")
+        other = self.own("ansible", "https://me:s3cret@git.example.com/acme/other.git")
+        text, failed = self.fleet.call("fleet_setup", {"references": {"p2": str(plain), "ansible": str(other)}})
+        self.assertFalse(failed, text)
+        self.assertNotIn("s3cret", text)
+        lines = {line.split(":", 1)[0]: line for line in self.lines(text)}
+        self.assertTrue(lines["p2"].startswith(f"p2: not recorded: {plain} is no git checkout: fatal: "), lines["p2"])
+        self.assertEqual(lines["ansible"], f"ansible: not recorded: {other} is a clone of "
+                                           f"https://me@git.example.com/acme/other.git, not file://{ansible_origin}")
+        self.assertNotIn("references", pepfleet.config())
+        self.assertFalse(self.repos.exists())
+
+    def test_a_relative_path_a_subdirectory_a_bare_repository_and_a_repo_without_a_row_are_refused(self):
+        url = f"file://{self.box.reference_origin('p2')}"
+        note = self.box.reference_note({"p2": url, "ansible": "file:///nowhere/ansible.git"})
+        self.box.reference_checkouts("ansible")
+        p2 = self.own("p2", url)
+        (p2 / "delphi").mkdir()
+        unconnected = self.box.root / "own" / "unconnected"
+        unconnected.mkdir()
+        self.box.git("init", "-q", cwd=unconnected)
+        bare = self.box.root / "reference-origins" / "p2.git"
+        for given, why in (("own/p2", "own/p2 is a relative path: give an absolute one, or one that starts with ~"),
+                           (str(p2 / "delphi"), f"{p2 / 'delphi'} is inside the checkout {p2}, not its top level: "
+                                                f"give {p2}"),
+                           (str(self.box.root / "nowhere"), f"{self.box.root / 'nowhere'} is no directory"),
+                           (str(unconnected), f"{unconnected} has no remote origin, so it is no clone of {url}")):
+            with self.subTest(given=given):
+                self.assertEqual(self.setup_lines(references={"p2": given})["p2"], f"p2: not recorded: {why}")
+        line = self.setup_lines(references={"p2": str(bare)})["p2"]
+        self.assertTrue(line.startswith(f"p2: not recorded: {bare} is no git checkout: fatal: "), line)
+        self.assertFalse((self.repos / "p2").exists())
+        lines = self.setup_lines(references={"pdx": str(p2)})
+        self.assertEqual(lines["pdx"], f"pdx: not recorded: {note} names no clone URL for it")
+        self.assertNotIn("references", pepfleet.config())
+
+    def test_an_origin_git_rewrites_is_compared_as_git_fetches_from_it(self):
+        origin = self.box.reference_origin("p2")
+        self.box.reference_note({"p2": f"file://{origin}", "ansible": "file:///nowhere/ansible.git"})
+        p2 = self.own("p2", "legacy:p2.git")
+        self.box.git("config", f"url.file://{origin.parent}/.insteadOf", "legacy:", cwd=p2)
+        self.assertEqual(self.setup_lines(references={"p2": str(p2)})["p2"], f"p2: uses {p2}")
+
+    def test_a_recorded_checkout_that_is_gone_is_said_and_not_cloned_until_an_empty_path_forgets_it(self):
+        origin = self.box.reference_origin("p2")
+        self.box.reference_note({"p2": f"file://{origin}", "ansible": "file:///nowhere/ansible.git"})
+        self.box.reference_checkouts("ansible")
+        p2 = self.own("p2", f"file://{origin}")
+        self.setup_lines(references={"p2": str(p2)})
+        shutil.rmtree(p2)
+        lines = self.setup_lines()
+        self.assertEqual(lines["p2"], f"p2: recorded {p2}, but {p2} is no directory: give fleet_setup its path in "
+                                      'references again, or "" to forget it')
+        self.assertFalse((self.repos / "p2").exists())
+        self.assertEqual(pepfleet.config()["references"], {"p2": str(p2)})
+        lines = self.setup_lines(references={"p2": ""})
+        self.assertEqual(lines["p2"], f"p2: forgot {p2}; cloned into {self.repos / 'p2'}")
+        self.assertEqual(pepfleet.config()["references"], {})
+
+    def test_a_refused_path_keeps_the_recorded_one(self):
+        origin = self.box.reference_origin("p2")
+        self.box.reference_note({"p2": f"file://{origin}", "ansible": "file:///nowhere/ansible.git"})
+        p2 = self.own("p2", f"file://{origin}")
+        self.setup_lines(references={"p2": str(p2)})
+        nowhere = self.box.root / "nowhere"
+        lines = self.setup_lines(references={"p2": str(nowhere)})
+        self.assertEqual(lines["p2"], f"p2: not recorded: {nowhere} is no directory; the recorded {p2} stays")
+        self.assertEqual(pepfleet.config()["references"], {"p2": str(p2)})
+
+    def test_without_a_vinculum_checkout_a_path_is_refused_and_a_recorded_one_kept_unchecked(self):
+        origin = self.box.reference_origin("p2")
+        self.box.reference_note({"p2": f"file://{origin}", "ansible": "file:///nowhere/ansible.git"})
+        p2 = self.own("p2", f"file://{origin}")
+        self.setup_lines(references={"p2": str(p2)})
+        elsewhere = self.box.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "notes.txt").write_text("mine\n")
+        ansible = self.own("ansible", "file:///nowhere/ansible.git")
+        text, failed = self.fleet.call("fleet_setup", {"checkout": str(elsewhere),
+                                                       "references": {"ansible": str(ansible)}})
+        self.assertTrue(failed)
+        lines = {line.split(":", 1)[0]: line for line in self.lines(text)}
+        self.assertEqual(lines["p2"], f"p2: recorded {p2}, not checked: no vinculum checkout to read its clone URL "
+                                      "from")
+        self.assertEqual(lines["ansible"], "ansible: not recorded: no vinculum checkout to read its clone URL from")
+        self.assertEqual(pepfleet.config()["references"], {"p2": str(p2)})
+
     def test_a_clone_that_needs_a_login_fails_at_once_and_prints_none(self):
         Unauthorized.seen = []
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Unauthorized)
@@ -308,6 +455,48 @@ class ReferenceReposTest(FleetCase):
         self.assertIn("terminal prompts disabled", lines["p2"])
         self.assertTrue(lines["ansible"].startswith("ansible: not cloned: "), lines["ansible"])
         self.assertFalse(any(path.name in ("p2", "ansible") for path in self.repos.iterdir()))
+
+
+class OriginTest(unittest.TestCase):
+    """The clone URLs fleet_setup takes as one repository's."""
+
+    URL = "https://dev.azure.com/acme/Shared%20Parts/_git/legacy"
+
+    def test_the_forms_azure_devops_names_a_repository_by_are_one_repository(self):
+        for origin in ("https://dev.azure.com/acme/Shared%20Parts/_git/legacy",
+                       "https://Acme@dev.azure.com/ACME/shared parts/_git/Legacy/",
+                       "https://me:token@dev.azure.com/acme/Shared%20Parts/_git/legacy.git",
+                       "git@ssh.dev.azure.com:v3/acme/Shared%20Parts/legacy",
+                       "ssh://git@ssh.dev.azure.com/v3/acme/Shared%20Parts/legacy.git/",
+                       "ssh://git@ssh.dev.azure.com:22/v3/acme/Shared%20Parts/legacy",
+                       "https://acme.visualstudio.com/Shared%20Parts/_git/legacy",
+                       "https://acme@acme.visualstudio.com/DefaultCollection/Shared%20Parts/_git/legacy",
+                       "acme@vs-ssh.visualstudio.com:v3/acme/Shared%20Parts/legacy"):
+            with self.subTest(origin=origin):
+                self.assertTrue(tools.same_repository(origin, self.URL))
+
+    def test_another_organisation_project_or_repository_is_another_repository(self):
+        for origin in ("https://dev.azure.com/acme/Shared%20Parts/_git/other",
+                       "git@ssh.dev.azure.com:v3/acme/Tools/legacy",
+                       "https://globex.visualstudio.com/Shared%20Parts/_git/legacy",
+                       "https://dev.azure.com/acme/_git/legacy",
+                       "https://git.example.com/acme/Shared%20Parts/_git/legacy",
+                       "git@github.com:acme/legacy.git"):
+            with self.subTest(origin=origin):
+                self.assertFalse(tools.same_repository(origin, self.URL))
+
+    def test_a_url_without_its_project_names_the_project_of_the_repositorys_name(self):
+        self.assertTrue(tools.same_repository("https://dev.azure.com/acme/_git/Legacy",
+                                              "git@ssh.dev.azure.com:v3/acme/legacy/legacy"))
+
+    def test_another_host_compares_host_and_path_without_scheme_login_or_git(self):
+        url = "https://git.example.com/team/tool.git"
+        for origin in ("git@git.example.com:team/tool", "ssh://git@git.example.com/Team/Tool/",
+                       "https://me:secret@git.example.com/team/tool"):
+            with self.subTest(origin=origin):
+                self.assertTrue(tools.same_repository(origin, url))
+        self.assertFalse(tools.same_repository("https://git.example.com/team/other.git", url))
+        self.assertTrue(tools.same_repository("/srv/git/p2.git/", "file:///srv/git/p2.git"))
 
 
 if __name__ == "__main__":

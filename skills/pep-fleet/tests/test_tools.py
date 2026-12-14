@@ -139,13 +139,46 @@ class HealthTest(FleetCase):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
         repos = Path(os.environ["HOME"]) / "repos"
-        self.assertEqual(checks["WARN reference repos"], f"WARN reference repos: ansible missing in {repos}: run "
-                                                         "fleet_setup, which clones them with your own git login; a "
+        self.assertEqual(checks["WARN reference repos"], f"WARN reference repos: p2 in {repos}; ansible missing in "
+                                                         f"{repos}: run fleet_setup, which clones them with your own "
+                                                         "git login, or give it your own checkouts in references; a "
                                                          "task that needs one hands back at that step")
         shutil.rmtree(repos / "p2")
         checks, _, failed = self.health()
         self.assertFalse(failed)
-        self.assertIn("WARN reference repos: p2 and ansible missing in", checks["WARN reference repos"])
+        self.assertTrue(checks["WARN reference repos"].startswith(f"WARN reference repos: p2 and ansible missing in "
+                                                                  f"{repos}: run fleet_setup"))
+
+    def own(self, name: str) -> Path:
+        """A git checkout of the developer's own outside ~/repos."""
+        path = self.box.root / "own" / name
+        self.box.git("init", "-q", str(path))
+        return path
+
+    def test_a_recorded_checkout_is_found_before_repos_and_each_recorded_one_is_named(self):
+        p2, pdx = self.own("p2"), self.own("pdx")
+        pepfleet.save_config(references={"p2": str(p2), "pdx": str(pdx)})
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        repos = Path(os.environ["HOME"]) / "repos"
+        self.assertEqual(checks["PASS reference repos"], f"PASS reference repos: p2 at {p2}; pdx at {pdx}; ansible "
+                                                         f"in {repos}")
+
+    def test_a_recorded_checkout_that_is_gone_warns_and_falls_back_to_repos(self):
+        gone = self.box.root / "own" / "p2"
+        pepfleet.save_config(references={"p2": str(gone)})
+        repos = Path(os.environ["HOME"]) / "repos"
+        stale = f"the recorded p2 checkout {gone} is no git checkout: give fleet_setup its path in references again, " \
+                'or "" to forget it'
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertEqual(checks["WARN reference repos"], f"WARN reference repos: p2 and ansible in {repos}; {stale}")
+        shutil.rmtree(repos / "p2")
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertTrue(checks["WARN reference repos"].startswith(f"WARN reference repos: ansible in {repos}; {stale}; "
+                                                                  f"p2 missing in {repos}: run fleet_setup"),
+                        checks["WARN reference repos"])
 
     def test_a_tailnet_login_the_broker_does_not_see_fails(self):
         self.box.tailscale(login="someone@example.org")
