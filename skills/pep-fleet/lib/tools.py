@@ -17,6 +17,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 
 import pepfleet
@@ -732,7 +733,7 @@ class Fleet:
         try:
             status, raw = pepfleet.resend(lambda: pepfleet.http("GET", address, headers=headers, timeout=30,
                                                                 proxies=True))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, HTTPException) as error:  # HTTPException: an answer cut off after its headers
             raise FleetError(f"GitHub did not answer for #{issue}: {error}") from None
         answer = pepfleet.json_or_none(raw)
         if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("title"), str):

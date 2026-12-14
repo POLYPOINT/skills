@@ -9,6 +9,7 @@ import stat
 import threading
 import time
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
 
@@ -714,6 +715,23 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(len(self.broker.seen("GET", "/repos/acme/vinculum/issues/7")), 1)
         self.assertIn("title: not read (GitHub answered HTTP 404 for #7)", text)
         self.assertEqual(pepfleet.read_claim(7)["branch"], "7-task")
+
+    def test_a_title_read_github_cuts_off_after_its_headers_keeps_the_claim(self):
+        real = pepfleet.http
+
+        def http(method, url, *args, **kwargs):
+            if url.endswith("/repos/acme/vinculum/issues/7"):
+                raise IncompleteRead(b"{", 99)  # what urllib raises when GitHub closes the connection mid-body
+            return real(method, url, *args, **kwargs)
+
+        with mock.patch.object(pepfleet, "http", http):
+            text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertIn("title: not read (GitHub did not answer for #7: IncompleteRead(1 bytes read, 99 more "
+                      "expected))", text)
+        self.assertEqual(pepfleet.read_claim(7)["branch"], "7-task")
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
 
     def test_an_issue_and_a_feature_together_are_refused(self):
         text, failed = self.take(issue=7, feature=900)
