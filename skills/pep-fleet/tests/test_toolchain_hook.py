@@ -133,6 +133,16 @@ class ToolchainHookTest(FleetCase):
                 self.assertEqual(self.sourced(shell, *BROKER_MODE), ["7", str(key), session_of(7), self.broker.url])
         self.assertEqual(str(pepfleet.key_file(7)), str(key))
 
+    def test_a_claims_worktree_git_worktree_move_took_elsewhere_gets_the_broker_mode_variables(self):
+        moved = self.box.root / "moved-7"
+        self.box.git("worktree", "add", "-q", "-b", "7-tidy-up", str(moved), cwd=self.box.checkout)
+        self.box.git("config", "extensions.worktreeConfig", "true", cwd=self.box.checkout)
+        self.box.git("config", "--worktree", "remote.origin.pushurl", "pepfleet::7", cwd=moved)
+        self.start(moved)
+        written = self.env_file.read_text().splitlines()
+        self.assertEqual(self.exported(), [f"export {name}" for name in BROKER_MODE])
+        self.assertIn("export DEPLOYMATE_ISSUE=7", written)
+
     def test_the_checkout_and_other_directories_get_no_broker_mode_variable(self):
         self.start(self.box.checkout / "_fleet")
         self.assertTrue(self.env_file.exists())

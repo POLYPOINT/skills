@@ -8,9 +8,10 @@ Bash command: the variables `mise env --json` gives, such as JAVA_HOME, and the 
 `mise bin-paths` put in front of PATH. PATH itself is not written down, since the PATH this process sees can be
 shorter than the one the Bash commands get. A line the file holds already is not written again.
 
-In a claim's worktree it first exports what the deploymate CLI's broker mode reads: DEPLOYMATE_BROKER_URL, the
-broker; DEPLOYMATE_ISSUE, the claim's issue; DEPLOYMATE_SSH_KEY, the claim's private key, whose .pub half the CLI
-sends on create; DEPLOYMATE_SESSION, the claim's session. The checkout gets none of them.
+In a claim's worktree, found as the gh shim finds it, after `git worktree move` too (pepfleet.claim_at), it first
+exports what the deploymate CLI's broker mode reads: DEPLOYMATE_BROKER_URL, the broker; DEPLOYMATE_ISSUE, the
+claim's issue; DEPLOYMATE_SSH_KEY, the claim's private key, whose .pub half the CLI sends on create;
+DEPLOYMATE_SESSION, the claim's session. The checkout gets none of them.
 
 Anywhere else the hook does nothing. It never blocks the session: a failure is one line on stderr, and it exits 0.
 Finding the broker searches the tailnet only when no search found it before, as fleet_take_task's did; that search,
@@ -101,12 +102,18 @@ def main(stream) -> None:
     cwd, env_file = event.get("cwd"), os.environ.get("CLAUDE_ENV_FILE")
     if not (isinstance(cwd, str) and cwd and env_file):
         return
-    record = pepfleet.claim_for(cwd)
     problems = []
-    if record is not None:
-        lines, problems = broker_mode(record)
+    try:
+        issue = pepfleet.claim_at(cwd)  # as the gh shim finds it, also where `git worktree move` took it
+    except OSError as error:
+        issue = None
+        problems.append(f"no broker mode: git cannot read the config of {cwd}: {error}")
+    claim = pepfleet.read_claim(issue) if issue is not None else None
+    if claim is not None:
+        lines, missing = broker_mode(claim)
+        problems.extend(missing)
         append(env_file, lines)
-    root = fleet_root(cwd, record)
+    root = fleet_root(cwd, pepfleet.claim_for(cwd))
     if root is not None and os.path.isdir(root):
         try:
             append(env_file, exports(root))
