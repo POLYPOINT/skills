@@ -431,6 +431,17 @@ class TakeTaskTest(FleetCase):
         [window] = usage.pending()
         self.assertEqual(window["claimed_at"], self.broker.windows[7][-1])
 
+    def test_the_release_after_a_failure_waits_300_s_for_the_broker(self):
+        blocker = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        blocker.mkdir()
+        (blocker / "note").write_text("mine\n")
+        with mock.patch.object(pepfleet, "request", wraps=pepfleet.request) as request:
+            text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("released the claim again", text)
+        releases = [call for call in request.call_args_list if call.args[0] == "DELETE"]
+        self.assertEqual([call.kwargs.get("timeout") for call in releases], [300])
+
     def test_a_take_that_fails_after_its_claim_ends_the_window_at_its_release(self):
         (self.box.root / "mise-fails").touch()
         text, failed = self.take(issue=7)
@@ -806,6 +817,13 @@ class StatusReleaseTest(FleetCase):
         self.assertEqual(self.lines(text)[0], self.broker.RELEASED.format(n=7))
         self.assertIn(f"the worktree {self.record['worktree']} stays", text)
         self.assertIn("claims: none on this machine", self.fleet.call("fleet_status", {})[0])
+
+    def test_release_waits_300_s_for_the_broker(self):
+        with mock.patch.object(pepfleet, "request", wraps=pepfleet.request) as request:
+            text, failed = self.fleet.call("fleet_release", {"issue": 7})
+        self.assertFalse(failed, text)
+        releases = [call for call in request.call_args_list if call.args[0] == "DELETE"]
+        self.assertEqual([call.kwargs.get("timeout") for call in releases], [300])
 
     def test_take_keeps_the_claims_window_and_release_reports_on_it(self):
         claimed_at = self.broker.windows[7][-1]
