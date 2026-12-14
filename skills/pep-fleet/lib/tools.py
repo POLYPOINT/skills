@@ -174,6 +174,14 @@ def branch_of(directory: Path) -> str:
     return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
 
 
+def kept_worktree(record: dict | None) -> tuple | None:
+    """(branch, worktree) of a claim's record while the worktree is on that branch, else None."""
+    branch, worktree = (record or {}).get("branch"), (record or {}).get("worktree")
+    if not (isinstance(branch, str) and branch and isinstance(worktree, str) and os.path.isdir(worktree)):
+        return None
+    return (branch, Path(worktree)) if branch_of(Path(worktree)) == branch else None
+
+
 def tracked_changes(directory: Path):
     """git status of the tracked files, without taking the index lock."""
     return git(directory, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
@@ -637,17 +645,24 @@ class Fleet:
         if git(checkout, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}",
                check=False).returncode:
             raise FleetError(f"origin has no branch {base}, the issue's base branch")
-        branch, start, worktree = plan_worktree(checkout, issue, title or "", base)
-        if worktree.exists():
-            if branch_of(worktree) != branch:
-                raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
-                                 "again")
-            start = "the worktree an earlier take left"
-        elif git(checkout, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-            git(checkout, "worktree", "add", str(worktree), branch)
-            start = f"the local branch {branch}"
+        # A renewed claim keeps its record's worktree, where the renew hook finds its sessions; planned again, the
+        # worktree moves when the title read fails on one take only. A new claim plans afresh: others may have pushed.
+        kept = kept_worktree(pepfleet.read_claim(issue)) if renewed else None
+        if kept:
+            branch, worktree = kept
+            start = "the worktree of the renewed claim"
         else:
-            git(checkout, "worktree", "add", str(worktree), "-b", branch, start)
+            branch, start, worktree = plan_worktree(checkout, issue, title or "", base)
+            if worktree.exists():
+                if branch_of(worktree) != branch:
+                    raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
+                                     "again")
+                start = "the worktree an earlier take left"
+            elif git(checkout, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
+                git(checkout, "worktree", "add", str(worktree), branch)
+                start = f"the local branch {branch}"
+            else:
+                git(checkout, "worktree", "add", str(worktree), "-b", branch, start)
         made["worktree"] = worktree
         git(checkout, "config", "extensions.worktreeConfig", "true")
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
@@ -706,7 +721,8 @@ class Fleet:
                     pepfleet.renew_file(issue).unlink(missing_ok=True)
         head = [f"claimed #{issue}" + (f": {title}" if title else "") + (f" ({url})" if url else "")]
         if untitled:
-            head.append(f"title: not read ({untitled}), so a new branch is named after the issue number alone")
+            named = ", so the branch is named after the issue number alone" if branch == f"{issue}-{slug('')}" else ""
+            head.append(f"title: not read ({untitled}){named}")
         head += [f"worktree: {worktree} on {branch}, from {start}",
                  "toolchain: mise install done in the worktree"]
         if released is not None:
