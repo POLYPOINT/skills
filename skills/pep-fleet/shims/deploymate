@@ -2,8 +2,9 @@
 """deploymate for a session with the pep-fleet plugin: the vinculum tree's _fleet/deploymate/deploymate.
 
 The checkout's recipes run `deploymate <command>` by name, and nothing else puts the CLI on this machine's PATH. The
-tree is the git top level of the working directory when it holds the CLI, as a claim's worktree and the checkout do,
-else the worktree of the claim DEPLOYMATE_ISSUE names. Elsewhere the shim exits 1 with the reason. The CLI replaces
+tree is the git top level of the working directory when it holds the CLI and is the checkout or one of its
+worktrees, a claim's among them, else the worktree of the claim DEPLOYMATE_ISSUE names; another repository's file
+of that name never runs. Elsewhere the shim exits 1 with the reason. The CLI replaces
 this process, with its arguments, stdin and environment, so its exit code is the caller's. In a claim's worktree the
 toolchain hook's DEPLOYMATE_BROKER_URL puts it in broker mode.
 """

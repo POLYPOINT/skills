@@ -573,22 +573,33 @@ def _read_line(connection: socket.socket) -> bytes:
 
 # --- the shims of the checkout's own commands --------------------------------------------------------------------
 
+def common_dir(directory: str) -> str | None:
+    """The git directory the repository holding directory shares with its worktrees, symlinks resolved; None
+    outside git."""
+    result = run(["git", "rev-parse", "--git-common-dir"], cwd=directory, timeout=20)
+    return os.path.realpath(os.path.join(directory, result.stdout.strip())) if result.returncode == 0 else None
+
+
 def tree_command(relative: str, cwd: str) -> str:
     """The path of a command in the vinculum tree, relative to its root: in the git top level of cwd when that holds
-    it, as a claim's worktree and the checkout do, else in the worktree of the claim DEPLOYMATE_ISSUE names, which
-    the toolchain hook exports in a claim's sessions. FleetError with the reason when neither holds it."""
+    it and is the checkout or one of its worktrees, as a claim's worktree is, else in the worktree of the claim
+    DEPLOYMATE_ISSUE names, which the toolchain hook exports in a claim's sessions. Another repository's file of
+    that name never runs. FleetError with the reason when neither holds it."""
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, timeout=20)
     path = os.path.join(top.stdout.strip(), relative)
     if top.returncode == 0 and os.path.isfile(path):
-        return path
+        here = common_dir(cwd)
+        if here is not None and here == common_dir(str(checkout_path())):
+            return path
     issue = os.environ.get("DEPLOYMATE_ISSUE", "").strip()
     if not issue:
-        raise FleetError(f"{cwd} is in no git tree that holds {relative}, and DEPLOYMATE_ISSUE names no claim")
+        raise FleetError(f"{cwd} is in no tree of the vinculum checkout that holds {relative}, and "
+                         "DEPLOYMATE_ISSUE names no claim")
     record = read_claim(int(issue)) if re.fullmatch(r"[0-9]+", issue) else None
     worktree = record.get("worktree") if record else None
     if not isinstance(worktree, str):
-        raise FleetError(f"{cwd} is in no git tree that holds {relative}, and this machine holds no claim on "
-                         f"DEPLOYMATE_ISSUE={issue}")
+        raise FleetError(f"{cwd} is in no tree of the vinculum checkout that holds {relative}, and this machine "
+                         f"holds no claim on DEPLOYMATE_ISSUE={issue}")
     path = os.path.join(worktree, relative)
     if not os.path.isfile(path):
         raise FleetError(f"the worktree of the claim on #{issue}, {worktree}, holds no {relative}")

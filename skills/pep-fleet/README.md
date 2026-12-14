@@ -52,7 +52,7 @@ The toolchain hook exports four variables in a session that starts in a claim's 
 
 One it cannot set, as when no broker answers the search, is a line on stderr, and the session starts with the others.
 
-- `shims/deploymate` runs the tree's `_fleet/deploymate/deploymate`, and `shims/fleet-secret` its `_fleet/openbao/fleet-secret`, which in broker mode runs `fleet-secret run deploymate -- <command>` as the command alone. The tree is the git top level of the working directory when it holds that file, as the checkout and a claim's worktree do, else the worktree of the claim `DEPLOYMATE_ISSUE` names. Anywhere else the shim exits 1 with the reason. Arguments, stdin, the environment and the exit code pass through unchanged.
+- `shims/deploymate` runs the tree's `_fleet/deploymate/deploymate`, and `shims/fleet-secret` its `_fleet/openbao/fleet-secret`, which in broker mode runs `fleet-secret run deploymate -- <command>` as the command alone. The tree is the git top level of the working directory when it holds that file and is the checkout or one of its worktrees, a claim's among them, else the worktree of the claim `DEPLOYMATE_ISSUE` names: another repository's file of that name never runs. Anywhere else the shim exits 1 with the reason. Arguments, stdin, the environment and the exit code pass through unchanged.
 
 What the Mac needs for DeployMate tasks:
 

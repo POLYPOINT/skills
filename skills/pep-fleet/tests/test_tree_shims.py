@@ -1,5 +1,6 @@
 """shims/deploymate and shims/fleet-secret: each runs the vinculum tree's own CLI, the one in the git top level of
-the working directory, else the one in the worktree of the claim DEPLOYMATE_ISSUE names."""
+the working directory when that is the checkout or one of its worktrees, else the one in the worktree of the claim
+DEPLOYMATE_ISSUE names."""
 
 import json
 import os
@@ -78,21 +79,33 @@ class TreeShimTest(FleetCase):
                     run = self.ran(self.shim(name, cwd, "status", DEPLOYMATE_ISSUE="7"))
                     self.assertEqual((run["cli"], run["args"]), (str(self.worktree / relative), ["status"]))
 
+    def test_another_repositorys_file_of_that_name_never_runs(self):
+        other = self.box.root / "other"
+        self.box.git("init", "-q", str(other))
+        for relative in COMMANDS.values():
+            self.cli(other, relative)
+        for name, relative in COMMANDS.items():
+            with self.subTest(name=name):
+                self.refused(self.shim(name, other), name, f"{other} is in no tree of the vinculum checkout that "
+                             f"holds {relative}, and DEPLOYMATE_ISSUE names no claim")
+                run = self.ran(self.shim(name, other, "list", DEPLOYMATE_ISSUE="7"))
+                self.assertEqual(run["cli"], str(self.worktree / relative))
+
     def test_outside_a_tree_without_deploymate_issue_the_shim_says_so(self):
         for issue in ({}, {"DEPLOYMATE_ISSUE": " "}):
             for name, relative in COMMANDS.items():
                 with self.subTest(issue=issue, name=name):
                     self.refused(self.shim(name, self.box.root, **issue), name,
-                                 f"{self.box.root} is in no git tree that holds {relative}, and DEPLOYMATE_ISSUE "
-                                 "names no claim")
+                                 f"{self.box.root} is in no tree of the vinculum checkout that holds {relative}, and "
+                                 "DEPLOYMATE_ISSUE names no claim")
 
     def test_an_issue_this_machine_holds_no_claim_on_is_refused(self):
         for issue in ("8", "seven"):
             for name, relative in COMMANDS.items():
                 with self.subTest(issue=issue, name=name):
                     self.refused(self.shim(name, self.box.root, DEPLOYMATE_ISSUE=issue), name,
-                                 f"{self.box.root} is in no git tree that holds {relative}, and this machine holds "
-                                 f"no claim on DEPLOYMATE_ISSUE={issue}")
+                                 f"{self.box.root} is in no tree of the vinculum checkout that holds {relative}, and this "
+                                 f"machine holds no claim on DEPLOYMATE_ISSUE={issue}")
 
     def test_a_claims_worktree_without_the_cli_is_refused(self):
         for relative in COMMANDS.values():
