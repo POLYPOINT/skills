@@ -346,6 +346,18 @@ def tailnet_login(status: dict) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
+def tagged_peers(status: dict, tag: str) -> list:
+    """(host name, IPv4 address) of each peer of a tailscale status that is online and carries the tag."""
+    found = []
+    for peer in (status.get("Peer") or {}).values():
+        if not (isinstance(peer, dict) and peer.get("Online") and tag in (peer.get("Tags") or [])):
+            continue
+        ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
+        if ipv4:
+            found.append((str(peer.get("HostName") or ipv4), ipv4))
+    return found
+
+
 def http(method: str, url: str, body: bytes | None = None, headers=None, timeout: float = REQUEST_SECONDS,
          proxies: bool = False):
     """(status, body) of an HTTP request: URLError when no connection is made, Dropped when the connection closes
@@ -406,14 +418,7 @@ def whoami_at(base: str):
 
 def discover(extra_path=()) -> str:
     """The broker's base URL: the peer online, tagged FLEET_TAG, whose broker port answers whoami first."""
-    status = tailscale_status(extra_path)
-    bases = []
-    for peer in (status.get("Peer") or {}).values():
-        if not (isinstance(peer, dict) and peer.get("Online") and FLEET_TAG in (peer.get("Tags") or [])):
-            continue
-        ipv4 = next((ip for ip in peer.get("TailscaleIPs") or [] if isinstance(ip, str) and "." in ip), None)
-        if ipv4:
-            bases.append(f"http://{ipv4}:{BROKER_PORT}")
+    bases = [f"http://{ipv4}:{BROKER_PORT}" for _, ipv4 in tagged_peers(tailscale_status(extra_path), FLEET_TAG)]
     if not bases:
         raise FleetError(f"no peer tagged {FLEET_TAG} is online on the tailnet, so no broker can answer: is "
                          "Tailscale logged in with your company login?")
