@@ -594,7 +594,7 @@ class Fleet:
         for name in [*REFERENCE_REPOS, *sorted(set(recorded) - set(REFERENCE_REPOS))]:
             path = recorded.get(name)
             if path is not None:
-                if (Path(path) / ".git").exists():
+                if git_checkout(path):
                     found.append(f"{name} at {path}")
                     continue
                 problems.append(f"the recorded {name} checkout {path} is no git checkout: {FORGET}")
@@ -1016,6 +1016,20 @@ def recorded_references() -> dict:
         return {}
     return {name: path for name, path in recorded.items()
             if isinstance(name, str) and isinstance(path, str) and os.path.isabs(path)}
+
+
+def git_checkout(path: str) -> bool:
+    """Whether path holds git's metadata: a .git directory, or a .git file, as a linked worktree has, whose gitdir is
+    still there. refgrep only asks that .git exists, and its git commands fail where the gitdir is gone."""
+    dot_git = os.path.join(path, ".git")
+    if os.path.isdir(dot_git):
+        return True
+    try:
+        with open(dot_git) as stream:
+            line = stream.readline()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return line.startswith("gitdir: ") and os.path.isdir(os.path.join(path, line[len("gitdir: "):].strip()))
 
 
 def own_checkout(given: str, url: str) -> tuple:

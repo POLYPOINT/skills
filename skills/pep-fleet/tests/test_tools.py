@@ -180,6 +180,17 @@ class HealthTest(FleetCase):
                                                                   f"p2 missing in {repos}: run fleet_setup"),
                         checks["WARN reference repos"])
 
+    def test_a_recorded_linked_worktree_whose_repository_moved_warns(self):
+        clone = self.own("p2-main")
+        self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        linked = self.box.root / "own" / "p2"
+        self.box.git("worktree", "add", "-q", str(linked), cwd=clone)
+        clone.rename(self.box.root / "own" / "p2-moved")  # its .git file names metadata no longer there
+        pepfleet.save_config(references={"p2": str(linked)})
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertIn(f"the recorded p2 checkout {linked} is no git checkout", checks["WARN reference repos"])
+
     def test_a_tailnet_login_the_broker_does_not_see_fails(self):
         self.box.tailscale(login="someone@example.org")
         checks, _, failed = self.health()

@@ -192,6 +192,18 @@ class ToolchainHookTest(FleetCase):
         self.assertIn("export DEPLOYMATE_ISSUE=7", written.splitlines())
         self.assertIn("export JAVA_HOME=", written)
 
+    def test_a_recorded_linked_worktree_whose_repository_moved_is_left_out(self):
+        clone = self.box.root / "own" / "p2-main"
+        self.box.git("init", "-q", str(clone))
+        self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        linked = self.box.root / "own" / "p2"
+        self.box.git("worktree", "add", "-q", str(linked), cwd=clone)
+        clone.rename(self.box.root / "own" / "p2-moved")  # its .git file names metadata no longer there
+        pepfleet.save_config(references={"p2": str(linked)})
+        with self.assertRaisesRegex(pepfleet.FleetError, f"^{re.escape(str(linked))}, the p2 checkout"):
+            self.start(self.worktree)
+        self.assertNotIn("REFERENCE_REPO_P2", self.env_file.read_text())
+
     def test_the_broker_url_is_the_one_a_search_found_before(self):
         with mock.patch.dict(os.environ):
             del os.environ["PEP_FLEET_BROKER"]

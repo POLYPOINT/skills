@@ -64,12 +64,12 @@ def broker_mode(record: dict) -> tuple:
 
 def references() -> tuple:
     """(an export line of REFERENCE_REPO_<NAME> for each reference checkout fleet_setup recorded, the reason for each
-    it leaves out). One no longer a git checkout is left out, by the test the checkout's tools apply: with the
-    variable unset they read ~/repos/<repo>, with it naming no checkout they stop."""
+    it leaves out). One no longer a git checkout, its gitdir gone too, is left out: with the variable unset the
+    checkout's tools read ~/repos/<repo>, with it naming no checkout they stop or fail."""
     lines, missing = [], []
     for name, path in sorted(tools.recorded_references().items()):
         variable = tools.reference_variable(name)
-        if os.path.exists(os.path.join(path, ".git")):
+        if tools.git_checkout(path):
             lines.append(f"export {variable}={shlex.quote(path)}")
         else:
             missing.append(f"{path}, the {name} checkout fleet_setup recorded, is no git checkout, so {variable} is "
