@@ -306,6 +306,14 @@ class HealthTest(FleetCase):
         self.assertTrue(failed)
         self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.130.0-alpha.1 (pinned 0.130.0)")
 
+    def test_a_version_newer_than_a_pinned_prerelease_build_passes(self):
+        self.main_pins(claude="2.1.334", codex="0.130.0-alpha.1+build.2")
+        self.prints_version("codex", "codex-cli 0.131.0")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: codex 0.131.0 (newer than the pinned "
+                                                  "0.130.0-alpha.1+build.2), claude 2.1.334 as pinned")
+
     def test_a_version_that_cannot_be_read_fails(self):
         self.prints_version("claude", "Claude Code")
         (self.box.root / "versions" / "codex").unlink()  # codex --version exits 1

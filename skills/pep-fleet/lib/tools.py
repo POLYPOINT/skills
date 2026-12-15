@@ -37,7 +37,7 @@ CLAIM_SECONDS = 360
 # Below this much free disk on the home volume, in GB of 10**9 bytes, the disk line fails, as on a fleet host.
 DISK_FLOOR_GB = 50
 GB = 10 ** 9
-VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:[-+][0-9A-Za-z.-]+)?")
+VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
 # The whole line of `<name> --version` that gives the tool's own version. A launcher may print other lines, with other
 # programs' versions, around it.
