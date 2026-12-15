@@ -17,6 +17,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 
 import pepfleet
@@ -116,7 +117,8 @@ def slug(title: str) -> str:
 def plan_worktree(checkout: Path, issue: int, title: str, base: str) -> tuple:
     """(branch, start, worktree) as the fleet's dispatcher plans them: a branch an earlier attempt pushed wins, the
     one named after the title, else the newest; otherwise the title's branch starts from origin/<base>. A branch
-    origin/<base> already contains is merged work, not an earlier attempt."""
+    origin/<base> already contains is merged work, not an earlier attempt. An empty title, as any title without a
+    word, names the branch <issue>-task."""
     prefix = f"{issue}-"
     own = prefix + slug(title)
     listed = git(checkout, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=3)",
@@ -170,6 +172,14 @@ def git(directory: Path, *args: str, timeout: float = GIT_SECONDS, check: bool =
 def branch_of(directory: Path) -> str:
     """The branch checked out in directory, "" for a detached HEAD."""
     return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
+
+
+def kept_worktree(record: dict | None) -> tuple | None:
+    """(branch, worktree) of a claim's record while the worktree is on that branch, else None."""
+    branch, worktree = (record or {}).get("branch"), (record or {}).get("worktree")
+    if not (isinstance(branch, str) and branch and isinstance(worktree, str) and os.path.isdir(worktree)):
+        return None
+    return (branch, Path(worktree)) if branch_of(Path(worktree)) == branch else None
 
 
 def tracked_changes(directory: Path):
@@ -570,17 +580,22 @@ class Fleet:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
         held = pepfleet.read_claim(issue) is not None  # taken on this machine before, maybe in a session at work
         asked = time.time()  # a release noted before it ended no window the broker's answer names
+        statuses = []
         try:
             claimed = pepfleet.request("POST", f"/v1/donor/claims/{issue}", {"named": "true" if named else None},
-                                       timeout=CLAIM_SECONDS)
-        except BrokerError:
-            raise
+                                       timeout=CLAIM_SECONDS, retry=True, statuses=statuses)
         except FleetError as error:
+            # A refusal of the first attempt made no claim; after a retry an earlier attempt may have made one.
+            if isinstance(error, BrokerError) and len(statuses) < 2:
+                raise
             raise FleetError(f"{error}. The claim of #{issue} may have landed all the same: take it again with "
                              f"issue {issue}, or run fleet_release with issue {issue}") from None
         # The broker renews a live claim of this donor's instead of making a new one, maybe a session's at work. A
         # broker older than the result field renews one without saying so: a claim this machine held counts as renewed.
-        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and held)
+        # A take sent again after a server error may find the claim its first attempt made or a session's at work, and
+        # cannot tell which: it counts as renewed, as a release after a later failure would end that session's claim.
+        retried = len(statuses) > 1
+        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and (held or retried))
         made = {}
         try:
             return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, made), False
@@ -588,11 +603,14 @@ class Fleet:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             if renewed:
-                raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as it was "
-                                 "yours before; take it again, or run fleet_release with issue "
-                                 f"{issue}.{left}") from None
+                since = "it was yours before"
+                if retried and not held:
+                    since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
+                             "attempt may have made it, or a session elsewhere holds it")
+                raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as {since}; "
+                                 f"take it again, or run fleet_release with issue {issue}.{left}") from None
             try:
-                pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS)
+                pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS, retry=True)
                 released = "released the claim again"
             except FleetError as release_error:
                 released = f"could not release the claim: {release_error}; run fleet_release with issue {issue}"
@@ -615,24 +633,36 @@ class Fleet:
         if not isinstance(base, str) or not base or \
                 git(checkout, "check-ref-format", f"refs/heads/{base}", check=False).returncode:
             raise FleetError(f"the broker's claim answer names no base branch git takes: {base!r}")
+        untitled = None  # why the title could not be read
         if not isinstance(title, str) or not title:
-            title, url = self._issue(issue)
+            title = None
+            try:
+                title, url = self._issue(issue)
+            except FleetError as error:  # the title names the branch and nothing else, so the claim goes on without it
+                untitled = str(error)
         git(checkout, "fetch", "--prune", "--quiet", "origin")
         self._fast_forward(checkout)
         if git(checkout, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}",
                check=False).returncode:
             raise FleetError(f"origin has no branch {base}, the issue's base branch")
-        branch, start, worktree = plan_worktree(checkout, issue, title, base)
-        if worktree.exists():
-            if branch_of(worktree) != branch:
-                raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
-                                 "again")
-            start = "the worktree an earlier take left"
-        elif git(checkout, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
-            git(checkout, "worktree", "add", str(worktree), branch)
-            start = f"the local branch {branch}"
+        # A renewed claim keeps its record's worktree, where the renew hook finds its sessions; planned again, the
+        # worktree moves when the title read fails on one take only. A new claim plans afresh: others may have pushed.
+        kept = kept_worktree(pepfleet.read_claim(issue)) if renewed else None
+        if kept:
+            branch, worktree = kept
+            start = "the worktree of the renewed claim"
         else:
-            git(checkout, "worktree", "add", str(worktree), "-b", branch, start)
+            branch, start, worktree = plan_worktree(checkout, issue, title or "", base)
+            if worktree.exists():
+                if branch_of(worktree) != branch:
+                    raise FleetError(f"{worktree} exists and is not on {branch}: move it aside, then take the task "
+                                     "again")
+                start = "the worktree an earlier take left"
+            elif git(checkout, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0:
+                git(checkout, "worktree", "add", str(worktree), branch)
+                start = f"the local branch {branch}"
+            else:
+                git(checkout, "worktree", "add", str(worktree), "-b", branch, start)
         made["worktree"] = worktree
         git(checkout, "config", "extensions.worktreeConfig", "true")
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
@@ -689,9 +719,12 @@ class Fleet:
                     pepfleet.delete_claim(issue)  # the renew time the lock made and the key pair, as fleet_release does
                 else:  # a take of a new claim made its key pair since, and writes its record once this lock is free
                     pepfleet.renew_file(issue).unlink(missing_ok=True)
-        head = [f"claimed #{issue}: {title}" + (f" ({url})" if url else ""),
-                f"worktree: {worktree} on {branch}, from {start}",
-                "toolchain: mise install done in the worktree"]
+        head = [f"claimed #{issue}" + (f": {title}" if title else "") + (f" ({url})" if url else "")]
+        if untitled:
+            named = ", so the branch is named after the issue number alone" if branch == f"{issue}-{slug('')}" else ""
+            head.append(f"title: not read ({untitled}){named}")
+        head += [f"worktree: {worktree} on {branch}, from {start}",
+                 "toolchain: mise install done in the worktree"]
         if released is not None:
             self.store.forget(issue)
             return "\n".join([*head, f"released: #{issue} was released at {released}, while its worktree was being "
@@ -713,10 +746,11 @@ class Fleet:
             raise FleetError(f"the broker's token names no repository: {repository!r}")
         headers = {"Authorization": f"Bearer {token['token']}", "Accept": "application/vnd.github+json",
                    "User-Agent": "pep-fleet"}
+        address = f"{pepfleet.github_api()}/repos/{repository}/issues/{issue}"
         try:
-            status, raw = pepfleet.http("GET", f"{pepfleet.github_api()}/repos/{repository}/issues/{issue}",
-                                        headers=headers, timeout=30, proxies=True)
-        except (OSError, ValueError) as error:
+            status, raw = pepfleet.resend(lambda: pepfleet.http("GET", address, headers=headers, timeout=30,
+                                                                proxies=True))
+        except (OSError, ValueError, HTTPException) as error:  # HTTPException: an answer cut off after its headers
             raise FleetError(f"GitHub did not answer for #{issue}: {error}") from None
         answer = pepfleet.json_or_none(raw)
         if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("title"), str):
@@ -762,7 +796,8 @@ class Fleet:
         record = pepfleet.read_claim(issue) or {}
         answer = {}
         try:
-            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS)
+            answer = pepfleet.request("DELETE", f"/v1/donor/claims/{issue}", timeout=pepfleet.RELEASE_SECONDS,
+                                      retry=True)
             # The broker's message names the issue and says who goes on with it: a fleet host, or a developer or a
             # human.
             message = answer.get("message")
@@ -843,7 +878,8 @@ def deploymate_rows() -> list:
     """The health rows (name, passed, detail) a DeployMate task needs to pass: the broker's env routes answer, and an
     env VM on the tailnet answers on ENV_PORTS."""
     try:
-        pepfleet.request("GET", "/v1/donor/envs", timeout=ENVS_SECONDS)
+        # A 503 here says the broker runs no DeployMate envs, which no retry changes.
+        pepfleet.request("GET", "/v1/donor/envs", timeout=ENVS_SECONDS, retry=False)
         envs = (True, "GET /v1/donor/envs answers")
     except FleetError as error:  # 503 from a broker without its DeployMate CLI
         envs = (False, f"GET /v1/donor/envs: {error}")

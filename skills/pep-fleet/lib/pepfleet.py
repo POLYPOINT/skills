@@ -51,6 +51,11 @@ REQUEST_SECONDS = 60
 # A claim release: the broker deletes the claim's DeployMate envs before it answers, which can take 300 s.
 RELEASE_SECONDS = 300
 TOKEN_SECONDS = 90
+# An answer a server sends when it could not reach GitHub or its own backend this time, which a request sent again
+# may get past.
+RETRY_STATUSES = (502, 503, 504)
+# Seconds before each retry of such an answer: four attempts in all.
+RETRY_WAITS = (1, 2, 4)
 # The CLI inside the macOS app, for a machine whose PATH has no tailscale.
 TAILSCALE_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # The lease of a claim lasts four hours; the hook renews it once two of them are left, as the fleet's hook does.
@@ -471,29 +476,52 @@ def broker_url(refresh: bool = False) -> str:
     return found
 
 
+def resend(send, statuses: list | None = None, retry: bool = True) -> tuple:
+    """The (status, body) send() returns. With retry it is called again after an answer of RETRY_STATUSES up to three
+    times, after the waits of RETRY_WAITS. statuses, a list, gets the status of each answer. An exception of send()
+    ends it."""
+    statuses = [] if statuses is None else statuses
+    status, raw = send()
+    statuses.append(status)
+    for wait in RETRY_WAITS if retry else ():
+        if status not in RETRY_STATUSES:
+            break
+        time.sleep(wait)
+        status, raw = send()
+        statuses.append(status)
+    return status, raw
+
+
 def request(method: str, path: str, query=None, body: bytes | None = None, content_type: str | None = None,
-            timeout: float = REQUEST_SECONDS) -> dict:
+            timeout: float = REQUEST_SECONDS, retry: bool | None = None, statuses: list | None = None) -> dict:
     """The broker's JSON answer to a donor route. BrokerError for an answer outside 2xx, FleetError when no broker
-    answers. A URL from an earlier search that no longer connects is searched for once more."""
+    answers. A URL from an earlier search that no longer connects is searched for once more.
+
+    With retry, a 502, 503 or 504 answer is asked again up to three times (resend); no 4xx is. retry is true for a GET
+    unless the caller says otherwise. A POST, PUT or DELETE opts in only where the broker makes the route idempotent,
+    as it does a claim's take and its release. statuses, a list, gets the status of each answer."""
     query = {key: value for key, value in (query or {}).items() if value is not None}
     headers = {"Accept": "application/json", **DONOR_MARKER}
     if content_type:
         headers["Content-Type"] = content_type
-    for attempt in (0, 1):
-        base = broker_url(refresh=attempt == 1)
-        url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        try:
-            status, raw = http(method, url, body, headers, timeout)
-            break
-        except urllib.error.URLError as error:  # no connection; a read that timed out is no URLError
-            if attempt == 0 and not os.environ.get("PEP_FLEET_BROKER"):
-                continue
-            raise FleetError(f"the broker at {base} does not answer: {error.reason}") from None
-        except Dropped:
-            size = f" to a request of {len(body) / 2 ** 20:.1f} MiB" if body and len(body) >= 2 ** 20 else ""
-            raise FleetError(f"the broker at {base} closed the connection without an answer{size}") from None
-        except OSError as error:
-            raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
+    target = path + ("?" + urllib.parse.urlencode(query) if query else "")
+
+    def send() -> tuple:
+        for attempt in (0, 1):
+            base = broker_url(refresh=attempt == 1)
+            try:
+                return http(method, base + target, body, headers, timeout)
+            except urllib.error.URLError as error:  # no connection; a read that timed out is no URLError
+                if attempt == 0 and not os.environ.get("PEP_FLEET_BROKER"):
+                    continue
+                raise FleetError(f"the broker at {base} does not answer: {error.reason}") from None
+            except Dropped:
+                size = f" to a request of {len(body) / 2 ** 20:.1f} MiB" if body and len(body) >= 2 ** 20 else ""
+                raise FleetError(f"the broker at {base} closed the connection without an answer{size}") from None
+            except OSError as error:
+                raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
+
+    status, raw = resend(send, statuses, method == "GET" if retry is None else retry)
     answer = json_or_none(raw)
     if not 200 <= status < 300:
         if isinstance(answer, dict) and isinstance(answer.get("error"), str):
