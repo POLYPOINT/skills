@@ -39,6 +39,10 @@ DISK_FLOOR_GB = 50
 GB = 10 ** 9
 VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:[-+][0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
+# The whole line of `<name> --version` that gives the tool's own version. A launcher may print other lines, with other
+# programs' versions, around it.
+VERSION_LINES = {"claude": re.compile(rf"^({VERSION.pattern}) \(Claude Code\)$", re.MULTILINE),
+                 "codex": re.compile(rf"^codex-cli ({VERSION.pattern})$", re.MULTILINE)}
 SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
@@ -1180,8 +1184,8 @@ def tool_version(name: str) -> str | None:
     if binary is None:
         return None
     result = run([binary, "--version"], timeout=30)
-    match = VERSION.search(result.stdout) if result.returncode == 0 else None
-    return match.group(0) if match else "unreadable"
+    match = VERSION_LINES[name].search(result.stdout) if result.returncode == 0 else None
+    return match.group(1) if match else "unreadable"
 
 
 def version_numbers(version: object) -> tuple | None:

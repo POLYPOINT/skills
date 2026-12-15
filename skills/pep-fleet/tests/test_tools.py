@@ -314,6 +314,22 @@ class HealthTest(FleetCase):
         self.assertEqual(checks["FAIL versions"], "FAIL versions: claude unreadable (pinned 2.1.334); codex "
                                                   "unreadable (pinned 0.130.0)")
 
+    def test_another_programs_version_beside_the_tools_own_is_not_read(self):
+        launcher = "Now using node v22.18.0 (npm v10.9.2)"
+        for tool, own, line in (
+                ("claude", "2.1.333 (Claude Code)", "FAIL versions: claude 2.1.333 (pinned 2.1.334)"),
+                ("claude", "", "FAIL versions: claude unreadable (pinned 2.1.334)"),
+                ("claude", "2.1.334 (Claude Code)", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned"),
+                ("codex", "codex-cli 0.129.0", "FAIL versions: codex 0.129.0 (pinned 0.130.0)"),
+                ("codex", "", "FAIL versions: codex unreadable (pinned 0.130.0)"),
+                ("codex", "codex-cli 0.130.0", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned")):
+            with self.subTest(tool=tool, own=own):
+                self.prints_version("claude", "2.1.334 (Claude Code)")
+                self.prints_version("codex", "codex-cli 0.130.0")
+                self.prints_version(tool, f"{launcher}\n{own}")
+                checks, _, _ = self.health()
+                self.assertIn(line, checks.values())
+
     def test_a_missing_claude_fails(self):
         os.unlink(self.box.fakes / "claude")
         checks, _, failed = self.health()
