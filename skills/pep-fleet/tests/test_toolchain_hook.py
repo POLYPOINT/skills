@@ -4,6 +4,7 @@ one in a claim's worktree the variables of the deploymate CLI's broker mode."""
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -153,6 +154,55 @@ class ToolchainHookTest(FleetCase):
         os.unlink(self.env_file)
         self.start(self.box.root / "repos")
         self.assertFalse(self.env_file.exists())
+
+    def test_a_claims_worktree_gets_the_recorded_reference_checkouts_and_the_checkout_and_elsewhere_none(self):
+        p2 = self.box.root / "my repos" / "p2"
+        self.box.git("init", "-q", str(p2))
+        clone = self.box.root / "own" / "pp-services"
+        self.box.git("init", "-q", str(clone))
+        self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        linked = self.box.root / "own" / "pp-services-review"  # a linked worktree, whose .git is a file
+        self.box.git("worktree", "add", "-q", str(linked), cwd=clone)
+        pepfleet.save_config(references={"p2": str(p2), "pp-services": str(linked)})
+        self.start(self.worktree / "apis")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.assertEqual(self.sourced(shell, "REFERENCE_REPO_P2", "REFERENCE_REPO_PP_SERVICES"),
+                                 [str(p2), str(linked)])
+        os.unlink(self.env_file)
+        self.start(self.box.checkout)
+        self.assertTrue(self.env_file.exists())
+        self.assertNotIn("REFERENCE_REPO_", self.env_file.read_text())
+        os.unlink(self.env_file)
+        self.start(self.box.root / "own")
+        self.assertFalse(self.env_file.exists())
+
+    def test_a_recorded_checkout_that_is_gone_is_left_out_and_said_and_the_others_are_written(self):
+        p2 = self.box.root / "own" / "p2"
+        self.box.git("init", "-q", str(p2))
+        gone = self.box.root / "own" / "ansible"
+        pepfleet.save_config(references={"p2": str(p2), "ansible": str(gone)})
+        why = (f"{gone}, the ansible checkout fleet_setup recorded, is no git checkout, so REFERENCE_REPO_ANSIBLE is "
+               'not set: give fleet_setup its path in references again, or "" to forget it')
+        with self.assertRaisesRegex(pepfleet.FleetError, f"^{re.escape(why)}$"):
+            self.start(self.worktree)
+        written = self.env_file.read_text()
+        self.assertIn(f"export REFERENCE_REPO_P2={p2}", written.splitlines())
+        self.assertNotIn("REFERENCE_REPO_ANSIBLE", written)
+        self.assertIn("export DEPLOYMATE_ISSUE=7", written.splitlines())
+        self.assertIn("export JAVA_HOME=", written)
+
+    def test_a_recorded_linked_worktree_whose_repository_moved_is_left_out(self):
+        clone = self.box.root / "own" / "p2-main"
+        self.box.git("init", "-q", str(clone))
+        self.box.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=clone)
+        linked = self.box.root / "own" / "p2"
+        self.box.git("worktree", "add", "-q", str(linked), cwd=clone)
+        clone.rename(self.box.root / "own" / "p2-moved")  # its .git file names metadata no longer there
+        pepfleet.save_config(references={"p2": str(linked)})
+        with self.assertRaisesRegex(pepfleet.FleetError, f"^{re.escape(str(linked))}, the p2 checkout"):
+            self.start(self.worktree)
+        self.assertNotIn("REFERENCE_REPO_P2", self.env_file.read_text())
 
     def test_the_broker_url_is_the_one_a_search_found_before(self):
         with mock.patch.dict(os.environ):

@@ -1,5 +1,5 @@
 {
-  "description": "Puts the plugin's shims (gh, fleet-secret, deploymate) ahead of PATH for the session's Bash commands, the checkout's pinned toolchain on PATH in the checkout and in a claim's worktree, and the deploymate CLI's broker mode variables in a claim's worktree, and renews the lease of the fleet task claim whose worktree the session works in.",
+  "description": "Puts the plugin's shims (gh, fleet-secret, deploymate) ahead of PATH for the session's Bash commands, the checkout's pinned toolchain on PATH in the checkout and in a claim's worktree, and the deploymate CLI's broker mode variables and the REFERENCE_REPO_<NAME> variables of the reference checkouts fleet_setup recorded in a claim's worktree, and renews the lease of the fleet task claim whose worktree the session works in.",
   "hooks": {
     "SessionStart": [
       {

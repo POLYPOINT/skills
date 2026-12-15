@@ -43,6 +43,9 @@ class ServerTest(FleetCase):
             self.assertTrue(tool["description"])
         release = next(tool for tool in tools if tool["name"] == "fleet_release")
         self.assertEqual(release["inputSchema"]["required"], ["issue"])
+        setup = next(tool for tool in tools if tool["name"] == "fleet_setup")
+        self.assertEqual(setup["inputSchema"]["properties"]["references"]["additionalProperties"], {"type": "string"})
+        self.assertIn("references", setup["description"])
 
     def test_an_unknown_method_is_32601_and_an_unknown_tool_32602(self):
         self.assertEqual(self.server.ask(5, "resources/list")["error"]["code"], -32601)
