@@ -37,8 +37,12 @@ CLAIM_SECONDS = 360
 # Below this much free disk on the home volume, in GB of 10**9 bytes, the disk line fails, as on a fleet host.
 DISK_FLOOR_GB = 50
 GB = 10 ** 9
-VERSION = re.compile(r"\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?")
+VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
+# The whole line of `<name> --version` that gives the tool's own version. A launcher may print other lines, with other
+# programs' versions, around it.
+VERSION_LINES = {"claude": re.compile(rf"^({VERSION.pattern}) \(Claude Code\)$", re.MULTILINE),
+                 "codex": re.compile(rf"^codex-cli ({VERSION.pattern})$", re.MULTILINE)}
 SLUG_LENGTH = 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # The fleet dispatcher's prompt: with the claim's session, the task skill takes the broker's claim as its own.
@@ -529,23 +533,29 @@ class Fleet:
         return True, f"running, logged in as {login}"
 
     def _versions(self, checkout: Path) -> tuple:
+        """Claude Code and Codex against the checkout's pin. One newer than its pin passes with a note, as a
+        developer's own tools update ahead of the pin."""
         pin = pepfleet.read_json(checkout / "_fleet" / "versions.json")
         if not isinstance(pin, dict):
             return False, f"no _fleet/versions.json in {checkout}: run fleet_setup"
-        have, problems, notes = [], [], []
+        newer, at_pin, problems, notes = [], [], [], []
         for name in PINNED:
             entry = pin.get(name)
             pinned = entry.get("version") if isinstance(entry, dict) else None
             version = tool_version(name)
+            numbers, pinned_numbers = version_numbers(version), version_numbers(pinned)
             if version is None and name == "codex":
                 notes.append("no codex, so a task's Codex review goes back to the fleet")
-            elif version != pinned:
-                problems.append(f"{name} {version or 'missing'} (pinned {pinned})")
+            elif numbers and pinned_numbers and numbers > pinned_numbers:
+                newer.append(f"{name} {version} (newer than the pinned {pinned})")
+            elif numbers and version == pinned:
+                at_pin.append(f"{name} {version}")
             else:
-                have.append(f"{name} {version}")
+                problems.append(f"{name} {version or 'missing'} (pinned {pinned})")
         if problems:
-            return False, "; ".join(problems + notes)
-        return True, ", ".join(have) + " as pinned" + "".join(f"; {note}" for note in notes)
+            return False, "; ".join(problems + newer + notes)
+        versions = newer + ([", ".join(at_pin) + " as pinned"] if at_pin else [])
+        return True, "; ".join([", ".join(versions), *notes])
 
     @staticmethod
     def _toolchain(checkout: Path) -> tuple:
@@ -1174,5 +1184,11 @@ def tool_version(name: str) -> str | None:
     if binary is None:
         return None
     result = run([binary, "--version"], timeout=30)
-    match = VERSION.search(result.stdout) if result.returncode == 0 else None
-    return match.group(0) if match else "unreadable"
+    match = VERSION_LINES[name].search(result.stdout) if result.returncode == 0 else None
+    return match.group(1) if match else "unreadable"
+
+
+def version_numbers(version: object) -> tuple | None:
+    """The numeric parts of a version, which compare as numbers: 2.1.100 is above 2.1.99. None for anything else."""
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None

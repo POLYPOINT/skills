@@ -2,6 +2,7 @@
 
 import collections
 import fcntl
+import json
 import os
 import shutil
 import socket
@@ -41,6 +42,17 @@ class HealthTest(FleetCase):
         patcher = mock.patch.object(tools, "ENV_PORTS", ports)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def prints_version(self, tool, output):
+        """What the fake tool answers to --version."""
+        (self.box.root / "versions" / tool).write_text(output + "\n")
+
+    def main_pins(self, **versions):
+        """A main, here and on GitHub, whose _fleet/versions.json pins these versions."""
+        pin = {tool: {"version": version} for tool, version in versions.items()}
+        (self.box.checkout / "_fleet" / "versions.json").write_text(json.dumps(pin))
+        self.box.git("commit", "-q", "-a", "-m", "other pins", cwd=self.box.checkout)
+        self.box.git("push", "-q", "origin", "main", cwd=self.box.checkout)
 
     def listening(self):
         listener = Listener()
@@ -228,10 +240,139 @@ class HealthTest(FleetCase):
         self.assertIn("claude 2.1.334 as pinned; no codex, so a task's Codex review goes back to the fleet",
                       checks["PASS versions"])
 
-    def test_a_tool_off_its_pin_fails(self):
-        (self.box.root / "versions" / "claude").write_text("2.1.400 (Claude Code)\n")
-        checks, _, _ = self.health()
-        self.assertIn("claude 2.1.400 (pinned 2.1.334)", checks["FAIL versions"])
+    def test_a_claude_newer_than_its_pin_passes_and_names_both(self):
+        self.prints_version("claude", "2.1.400 (Claude Code)")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: claude 2.1.400 (newer than the pinned 2.1.334), "
+                                                  "codex 0.130.0 as pinned")
+
+    def test_a_codex_newer_than_its_pin_passes_and_names_both(self):
+        self.prints_version("codex", "codex-cli 0.131.0")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: codex 0.131.0 (newer than the pinned 0.130.0), "
+                                                  "claude 2.1.334 as pinned")
+
+    def test_a_newer_claude_without_codex_passes_and_keeps_the_codex_note(self):
+        self.prints_version("claude", "2.1.400 (Claude Code)")
+        os.unlink(self.box.fakes / "codex")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: claude 2.1.400 (newer than the pinned 2.1.334); no "
+                                                  "codex, so a task's Codex review goes back to the fleet")
+
+    def test_a_newer_version_that_sorts_first_as_text_passes(self):
+        self.main_pins(claude="2.1.99", codex="0.99.0")
+        self.prints_version("claude", "2.1.100 (Claude Code)")
+        self.prints_version("codex", "codex-cli 0.100.0")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: claude 2.1.100 (newer than the pinned 2.1.99), "
+                                                  "codex 0.100.0 (newer than the pinned 0.99.0)")
+
+    def test_an_older_version_that_sorts_last_as_text_fails(self):
+        self.main_pins(claude="2.1.100", codex="0.100.0")
+        self.prints_version("claude", "2.1.99 (Claude Code)")
+        self.prints_version("codex", "codex-cli 0.99.0")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude 2.1.99 (pinned 2.1.100); codex 0.99.0 "
+                                                  "(pinned 0.100.0)")
+
+    def test_a_claude_older_than_its_pin_fails(self):
+        self.prints_version("claude", "2.1.333 (Claude Code)")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude 2.1.333 (pinned 2.1.334)")
+
+    def test_a_codex_older_than_its_pin_fails(self):
+        self.prints_version("codex", "codex-cli 0.129.0")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.129.0 (pinned 0.130.0)")
+
+    def test_an_older_codex_beside_a_newer_claude_fails_and_names_both(self):
+        self.prints_version("claude", "2.1.400 (Claude Code)")
+        self.prints_version("codex", "codex-cli 0.129.0")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.129.0 (pinned 0.130.0); claude 2.1.400 "
+                                                  "(newer than the pinned 2.1.334)")
+
+    def test_a_prerelease_of_the_pinned_version_is_not_newer_and_fails(self):
+        self.prints_version("codex", "codex-cli 0.130.0-alpha.1")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.130.0-alpha.1 (pinned 0.130.0)")
+
+    def test_a_version_newer_than_a_pinned_prerelease_build_passes(self):
+        self.main_pins(claude="2.1.334", codex="0.130.0-alpha.1+build.2")
+        self.prints_version("codex", "codex-cli 0.131.0")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["PASS versions"], "PASS versions: codex 0.131.0 (newer than the pinned "
+                                                  "0.130.0-alpha.1+build.2), claude 2.1.334 as pinned")
+
+    def test_a_version_that_cannot_be_read_fails(self):
+        self.prints_version("claude", "Claude Code")
+        (self.box.root / "versions" / "codex").unlink()  # codex --version exits 1
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude unreadable (pinned 2.1.334); codex "
+                                                  "unreadable (pinned 0.130.0)")
+
+    def test_another_programs_version_beside_the_tools_own_is_not_read(self):
+        launcher = "Now using node v22.18.0 (npm v10.9.2)"
+        for tool, own, line in (
+                ("claude", "2.1.333 (Claude Code)", "FAIL versions: claude 2.1.333 (pinned 2.1.334)"),
+                ("claude", "", "FAIL versions: claude unreadable (pinned 2.1.334)"),
+                ("claude", "2.1.334 (Claude Code)", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned"),
+                ("codex", "codex-cli 0.129.0", "FAIL versions: codex 0.129.0 (pinned 0.130.0)"),
+                ("codex", "", "FAIL versions: codex unreadable (pinned 0.130.0)"),
+                ("codex", "codex-cli 0.130.0", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned")):
+            with self.subTest(tool=tool, own=own):
+                self.prints_version("claude", "2.1.334 (Claude Code)")
+                self.prints_version("codex", "codex-cli 0.130.0")
+                self.prints_version(tool, f"{launcher}\n{own}")
+                checks, _, _ = self.health()
+                self.assertIn(line, checks.values())
+
+    def test_a_missing_claude_fails(self):
+        os.unlink(self.box.fakes / "claude")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude missing (pinned 2.1.334)")
+
+    def test_a_missing_claude_without_a_pin_fails(self):
+        self.main_pins(codex="0.130.0")
+        os.unlink(self.box.fakes / "claude")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude missing (pinned None)")
+
+    def test_a_pin_that_cannot_be_read_fails(self):
+        pins, codex = self.box.checkout / "_fleet" / "versions.json", {"codex": {"version": "0.130.0"}}
+        for name, claude, shown in (("no entry", {}, "None"),
+                                    ("no version", {"claude": {}}, "None"),
+                                    ("an entry that is no object", {"claude": "2.1.334"}, "None"),
+                                    ("a number", {"claude": {"version": 2.1}}, "2.1"),
+                                    ("a word", {"claude": {"version": "latest"}}, "latest"),
+                                    ("a version with more behind it", {"claude": {"version": "2.1.1 or so"}},
+                                     "2.1.1 or so")):
+            with self.subTest(name):
+                pins.write_text(json.dumps({**claude, **codex}))
+                checks, _, _ = self.health()
+                self.assertEqual(checks["FAIL versions"], f"FAIL versions: claude 2.1.334 (pinned {shown})")
+
+    def test_a_pin_file_that_cannot_be_read_fails(self):
+        pins = self.box.checkout / "_fleet" / "versions.json"
+        for name, text in (("not JSON", "{broken"), ("no object", "[]"), ("no file", None)):
+            with self.subTest(name):
+                pins.unlink() if text is None else pins.write_text(text)
+                checks, _, _ = self.health()
+                self.assertEqual(checks["FAIL versions"], f"FAIL versions: no _fleet/versions.json in "
+                                                          f"{self.box.checkout}: run fleet_setup")
 
     def test_the_toolchain_runs_mise_in_the_checkout(self):
         self.health()
