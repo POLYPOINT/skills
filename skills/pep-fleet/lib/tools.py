@@ -324,6 +324,12 @@ def same_window(record: dict | None, answer: dict) -> bool:
     return mine is None or answered is None or mine == answered
 
 
+def opened_here(record: dict | None) -> bool:
+    """Whether a take on this machine opened the window its claim record names, as that take noted: False for a
+    record of a take that renewed a claim, of an older plugin, or whose claimed_at the renew hook moved since."""
+    return isinstance(record, dict) and "opened" in record and record["opened"] == record.get("claimed_at")
+
+
 def claimed_from(answer: dict) -> str | None:
     """The machine a claim answer says its window was opened from; None for a broker that names none."""
     machine = answer.get("claimed_from")
@@ -340,15 +346,20 @@ def claim_head(issue: int, answer: dict, renewed: bool) -> str:
 
 
 def renewal_line(issue: int, answer: dict, record: dict | None, first: int | None) -> str:
-    """The line on who took the claim a take renewed: a take on this machine, whose record of the window is record;
-    else, where the broker answered the first attempt with the status first, that attempt or a session on another
-    machine, which the take cannot tell apart; else a session on another machine."""
+    """The line on who took the claim a take renewed: a take on this machine, whose record of the window is record,
+    and unless that take opened the window, a session on another machine too; else, where the broker answered the
+    first attempt with the status first, that attempt or a session on another machine, which the take cannot tell
+    apart; else a session on another machine."""
     if record is not None:
         taken = record.get("taken_at")
         worktree = record.get("worktree")
         return (f"claim: a session on this machine took #{issue} before" +
                 (f", at {taken}" if isinstance(taken, str) else "") +
-                (f", with the worktree {worktree}" if isinstance(worktree, str) else ""))
+                (f", with the worktree {worktree}" if isinstance(worktree, str) else "") +
+                ("" if opened_here(record) else
+                 f", but this machine has no note that it opened the claim, so a session on "
+                 f"{claimed_from(answer) or 'another machine'} may be at work on #{issue}; a fleet_release here ends "
+                 "that session's claim too"))
     if first is not None:
         return (f"claim: the broker answered HTTP {first} first and then had #{issue} as yours: the first attempt may "
                 "have made the claim, or a session on another machine holds it, and this take cannot tell which; a "
@@ -848,18 +859,24 @@ class Fleet:
         retried = len(statuses) > 1
         renewed = claimed.get("result") == "renewed" or ("result" not in claimed and (earlier is not None or retried))
         here = same_window(earlier, claimed)
+        opened = not renewed or (here and opened_here(earlier))  # this machine opened the window the answer names
         renewal = None
         if renewed:
             renewal = renewal_line(issue, claimed, earlier if here else None, statuses[0] if retried else None)
         made = {}
         try:
-            return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, renewal, made), False
+            return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, opened, renewal,
+                                 made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             if renewed:
-                if here:
+                if here and opened:
                     since = "it was yours before"
+                elif here:
+                    since = ("it was yours before, but this machine has no note that it opened it, so a session on "
+                             f"{claimed_from(claimed) or 'another machine'} may be at work on it, whose claim a "
+                             "fleet_release here ends too")
                 elif retried:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
                              "attempt may have made it, or a session elsewhere holds it, whose claim a fleet_release "
@@ -884,7 +901,7 @@ class Fleet:
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
     def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, asked: float,
-                 renewed: bool, renewal: str | None, made: dict) -> str:
+                 renewed: bool, opened: bool, renewal: str | None, made: dict) -> str:
         mine = file_at(pepfleet.key_file(issue))  # the key pair as the broker's answer found it
         session = claimed.get("session")
         if not is_uuid(session):
@@ -974,7 +991,7 @@ class Fleet:
                                       "worktree": str(worktree), "checkout": str(checkout), "key": str(key),
                                       "session": session, "base_branch": base,
                                       "taken_at": pepfleet.stamp(time.time()), "holder": claimed.get("holder"),
-                                      "claimed_at": claimed_at})
+                                      "claimed_at": claimed_at, **({"opened": claimed_at} if opened else {})})
                 pepfleet.renew_due(issue, time.time() + pepfleet.RENEW_EVERY)
             elif pepfleet.read_claim(issue) is None:
                 if file_at(key) == mine:

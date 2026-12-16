@@ -6,7 +6,8 @@ The state lives in ${XDG_STATE_HOME:-~/.local/state}/pep-fleet/, mode 0700:
     config.json             the checkout fleet_setup cloned or found, and the donor's own reference checkouts it
                             recorded, {repo: path} under references
     claims/<n>.json         a claim this machine holds: issue, branch, worktree, key, checkout, taken_at,
-                            claimed_at, the claim's session and its base branch
+                            claimed_at, the claim's session and its base branch, and opened, the claimed_at of the
+                            window when a take on this machine opened it
     claims/<n>.renew        its mtime is when the hook renews the claim next
     keys/<n>, keys/<n>.pub  the claim's SSH key pair
     run/<pid>.sock          the token socket of a running MCP server

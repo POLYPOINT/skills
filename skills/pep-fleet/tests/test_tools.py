@@ -1133,6 +1133,52 @@ class TakeTaskTest(FleetCase):
             f"claim: a session on this machine took #7 before, at {earlier['taken_at']}, with the worktree "
             f"{earlier['worktree']}"])
 
+    def here_after_elsewhere_line(self, machine: str) -> str:
+        record = pepfleet.read_claim(7)
+        return (f"claim: a session on this machine took #7 before, at {record['taken_at']}, with the worktree "
+                f"{record['worktree']}, but this machine has no note that it opened the claim, so a session on "
+                f"{machine} may be at work on #7; a fleet_release here ends that session's claim too")
+
+    def test_a_take_again_of_a_claim_this_machine_renewed_from_another_still_names_the_other_machine(self):
+        claimed_at = self.taken_elsewhere("mac-two")
+        self.assertFalse(self.take(issue=7)[1])  # warned; the developer said no, and the record stays
+        line = self.here_after_elsewhere_line("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-two: {self.title}", line])
+
+    def test_a_record_with_no_note_of_who_opened_the_claim_names_the_other_machine_as_possible(self):
+        # A record of an older plugin, which noted nothing of who opened the window: this machine may have renewed
+        # another machine's claim then and said only that it claimed it.
+        claimed_at = self.taken_elsewhere("mac-two")
+        self.assertFalse(self.take(issue=7)[1])
+        pepfleet.write_claim({key: value for key, value in pepfleet.read_claim(7).items() if key != "opened"})
+        line = self.here_after_elsewhere_line("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-two: {self.title}", line])
+
+    def test_a_take_again_of_a_claim_this_machine_opened_keeps_saying_it_took_it_before(self):
+        self.assertFalse(self.take(issue=7)[1])
+        self.assertFalse(self.take(issue=7)[1])
+        record = pepfleet.read_claim(7)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[1], f"claim: a session on this machine took #7 before, at "
+                                              f"{record['taken_at']}, with the worktree {record['worktree']}")
+
+    def test_a_failure_after_a_take_again_of_a_claim_this_machine_renewed_from_another_warns_of_the_release(self):
+        self.taken_elsewhere("mac-two")
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("The claim stays, as it was yours before, but this machine has no note that it opened it, so a "
+                      "session on mac-two may be at work on it, whose claim a fleet_release here ends too;", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+
     def test_a_failure_after_a_retried_take_renewed_a_claim_this_machine_has_an_older_record_of_cannot_tell(self):
         self.broker.claimed_at = stamp(time.time() - 7200)
         self.assertFalse(self.take(issue=7)[1])
