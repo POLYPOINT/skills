@@ -303,8 +303,7 @@ class Fleet:
             if name == "fleet_wait":
                 return self.wait(_issues(arguments), _seconds(arguments, "timeout"))
             if name == "fleet_release":
-                issue = _number(arguments, "issue", required=True)
-                return self.release(issue, _flag(arguments, "remove_worktree"))
+                return self.release(_number(arguments, "issue", required=True), _flag(arguments, "remove_worktree"))
         except FleetError as error:
             return str(error), True
         return f"unknown tool: {name}", True
@@ -1013,36 +1012,34 @@ class Fleet:
         seconds = min(asked, WAIT_CAP)
         lines = [f"timeout: {asked} s is above the cap of {WAIT_CAP} s, so the wait lasted {WAIT_CAP} s at most"] \
             if asked > WAIT_CAP else []
-
-        def ended(issue: int, first: bool) -> str | None:
-            record = pepfleet.read_claim(issue)
-            if record is None and first:
-                return f"#{issue}: this machine holds no claim on it"
-            if record is None:
-                return f"#{issue} stopped: its record is gone"
-            return f"#{issue} stopped: {record['stopped']}" if record.get("stopped") else None
-
         deadline = time.monotonic() + seconds
         first = True
         while True:
-            stopped = {issue: why for issue in issues for why in [ended(issue, first)] if why}
+            stopped = {}
+            for issue in issues:
+                record = pepfleet.read_claim(issue)
+                if record is None:
+                    stopped[issue] = (f"#{issue}: this machine holds no claim on it" if first
+                                      else f"#{issue} stopped: its record is gone")
+                elif record.get("stopped"):
+                    stopped[issue] = f"#{issue} stopped: {record['stopped']}"
             left = deadline - time.monotonic()
             if stopped or left <= 0:
                 break
             first = False
             time.sleep(min(WAIT_POLL, left))
-        if not stopped:
+        if stopped:
+            lines.extend(stopped.values())
+            held = [f"#{issue}" for issue in issues if issue not in stopped]
+            if held:
+                lines.append("still held: " + ", ".join(held))
+        else:
             names = ", ".join(f"#{issue}" for issue in issues)
             lines.append(f"none of {names} stopped within {seconds} s" if len(issues) > 1
                          else f"{names} did not stop within {seconds} s")
-            return "\n".join(lines), False
-        lines.extend(stopped.values())
-        held = [f"#{issue}" for issue in issues if issue not in stopped]
-        if held:
-            lines.append("still held: " + ", ".join(held))
         return "\n".join(lines), False
 
-    def release(self, issue: int, remove_worktree: bool = False) -> tuple:
+    def release(self, issue: int, remove_worktree: bool) -> tuple:
         record = pepfleet.read_claim(issue) or {}
         answer = {}
         try:
