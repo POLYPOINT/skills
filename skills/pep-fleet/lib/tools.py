@@ -74,6 +74,11 @@ ADO_URLS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"(?P<repo>[^/]+)",
 ))
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
+# The worktree's package workspace, whose node_modules a take prepares, and how long its clone or install may take.
+WEBAPPS = "webapps"
+NODE_MODULES_SECONDS = 900
+# macOS's own cp, for its -c (clonefile): a GNU cp ahead on PATH reads -c as --preserve=context.
+MACOS_CP = "/bin/cp"
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -101,9 +106,9 @@ TOOLS = [
                     "reach pass.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
-     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
-                    "the next free one for the capabilities fleet_health lists, a named issue, or the next free one "
-                    "under a feature.",
+     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed "
+                    "and its webapps/node_modules prepared: the next free one for the capabilities fleet_health "
+                    "lists, a named issue, or the next free one under a feature.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The issue to take."},
          "feature": {"type": "integer", "minimum": 1,
@@ -816,6 +821,7 @@ class Fleet:
         why = mise_install(mise, worktree, INSTALL_SECONDS, brew_bins())
         if why:
             raise FleetError(f"no toolchain in {worktree}: {why}")
+        modules = self._node_modules(checkout, worktree, mise, issue)
         key = pepfleet.key_file(issue)
         if not renewed or not key.exists():
             # A new claim gets a key pair of its own; a renewed one keeps the pair made for it.
@@ -848,7 +854,7 @@ class Fleet:
             named = ", so the branch is named after the issue number alone" if branch == f"{issue}-{slug('')}" else ""
             head.append(f"title: not read ({untitled}){named}")
         head += [f"worktree: {worktree} on {branch}, from {start}",
-                 "toolchain: mise install done in the worktree"]
+                 "toolchain: mise install done in the worktree", *([modules] if modules else [])]
         if released is not None:
             self.store.forget(issue)
             return "\n".join([*head, f"released: #{issue} was released at {released}, while its worktree was being "
@@ -861,6 +867,52 @@ class Fleet:
             "",
             f"Start Claude Code in {worktree} and say: {PROMPT.format(issue=issue, session=session)}",
         ])
+
+    def _node_modules(self, checkout: Path, worktree: Path, mise: str, issue: int) -> str | None:
+        """The take's line on the worktree's webapps/node_modules, None for a worktree without webapps/package.json.
+        One the worktree has already, as a renewed claim's may, stays as it is. Else a copy-on-write clone of the
+        checkout's when package.json and bun.lock match it, or a frozen bun install. A failure is the line and leaves
+        no node_modules, so the claim and its worktree stay and a later install starts clean."""
+        webapps = worktree / WEBAPPS
+        if not (webapps / "package.json").is_file():
+            return None
+        target = webapps / "node_modules"
+        if os.path.lexists(target):
+            return f"node_modules: the worktree has {WEBAPPS}/node_modules already, which stays as it is"
+        source = checkout / WEBAPPS / "node_modules"
+        try:
+            if same_files(checkout / WEBAPPS, webapps, ("package.json", "bun.lock")) and source.is_dir() \
+                    and not source.is_symlink():
+                done = (f"cloned the checkout's {WEBAPPS}/node_modules, as {WEBAPPS}/package.json and "
+                        f"{WEBAPPS}/bun.lock match it")
+                why = clone_tree(source, target, self.platform)
+            else:
+                done = f"bun install --frozen-lockfile done in {WEBAPPS}/"
+                why = self._bun_install(mise, webapps, issue)
+        except Exception as error:  # this step fails no take
+            why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
+        if why is None:
+            return f"node_modules: {done}"
+        shutil.rmtree(target, ignore_errors=True)
+        return (f"node_modules: not prepared: {why}. Install it in {webapps} with "
+                f"`PDX_FEED_TOKEN=$(pep-fleet-token ado --issue {issue}) bun install --frozen-lockfile`")
+
+    def _bun_install(self, mise: str, webapps: Path, issue: int) -> str | None:
+        """`bun install --frozen-lockfile` in webapps with the claim's Azure DevOps token for the package feed, which
+        lives in bun's environment alone: None, or why it failed."""
+        try:
+            token = self.store.get("ado", issue)["token"]
+        except FleetError as error:
+            return f"no Azure DevOps token for the package feed: {error}"
+        listed = run([mise, "bin-paths"], cwd=str(webapps), timeout=60, extra_path=brew_bins())
+        if listed.returncode:
+            return mise_failure(listed)
+        # The tools the worktree pins ahead of PATH, as the toolchain hook puts them: bun, and the node its scripts run.
+        bins = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+        path = os.pathsep.join([*bins, pepfleet.tool_env(brew_bins())["PATH"]])
+        result = run(["bun", "install", "--frozen-lockfile"], cwd=str(webapps), timeout=NODE_MODULES_SECONDS,
+                     extra_env={"PATH": path, "PDX_FEED_TOKEN": token})
+        return failure(result).replace(token, "<token>") if result.returncode else None
 
     def _issue(self, issue: int) -> tuple:
         """The issue's title and URL from GitHub, with the claim's token."""
@@ -1033,6 +1085,36 @@ def remove_worktree_of(record: dict) -> str:
         return f"removed the worktree {worktree}; its branch {branch} stays, as git branch -D failed: " \
                f"{git_reason(deleted)}"
     return f"removed the worktree {worktree} and its branch {branch}"
+
+
+def same_files(left: Path, right: Path, names: tuple) -> bool:
+    """Whether each named file is in both directories with the same bytes."""
+    try:
+        return all((left / name).read_bytes() == (right / name).read_bytes() for name in names)
+    except OSError:
+        return False
+
+
+def clone_tree(source: Path, target: Path, platform: str) -> str | None:
+    """Copy the directory source to target copy-on-write where the file system can: clonefile on macOS, reflinks
+    elsewhere. The copy is made beside target and moved there once whole, so one that fails or runs past its time
+    leaves nothing at target. None, or why it failed."""
+    try:
+        temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.pep-fleet-", dir=str(target.parent)))
+    except OSError as error:
+        return f"no copy in {target.parent}: {error.strerror or error}"
+    copy = temp / target.name
+    command = [MACOS_CP, "-c", "-R"] if platform == "darwin" else ["cp", "-R", "--reflink=auto"]
+    try:
+        result = run([*command, str(source), str(copy)], timeout=NODE_MODULES_SECONDS)
+        if result.returncode:
+            return failure(result)
+        os.rename(copy, target)
+    except OSError as error:
+        return f"copied, but not moved to {target}: {error.strerror or error}"
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+    return None
 
 
 def docker_answers(extra_path=()) -> bool:

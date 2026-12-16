@@ -97,6 +97,20 @@ elif name == "git-lfs" and args == ["install", "--local"]:
     subprocess.run(["git", "config", "filter.lfs.process", "git-lfs filter-process"], check=True)
 elif name == "colima":
     open(os.path.join(ROOT, "docker-up"), "w").close()
+elif name == "bun":
+    # A frozen install fills node_modules/ in its directory; bun-token keeps the feed token bun was given.
+    with open(os.path.join(ROOT, "bun-token"), "w") as seen:
+        seen.write(os.environ.get("PDX_FEED_TOKEN", ""))
+    os.makedirs(os.path.join("node_modules", "left-pad"), exist_ok=True)
+    if os.path.exists(os.path.join(ROOT, "bun-fails")):
+        sys.exit("error: GET https://feed.example.com/@pdx/core - 401 for " + os.environ.get("PDX_FEED_TOKEN", ""))
+elif name == "cp":
+    import shutil
+    source, target = args[-2:]
+    if os.path.exists(os.path.join(ROOT, "cp-fails")):
+        os.makedirs(os.path.join(target, "half"))
+        sys.exit(f"cp: {target}/half: No space left on device")
+    shutil.copytree(source, target, symlinks=True)
 elif name in ("claude", "codex"):
     with open(os.path.join(ROOT, "versions", name)) as version:
         print(version.read().strip())
@@ -258,8 +272,8 @@ class Sandbox:
             raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
         return result.stdout.rstrip("\n")
 
-    def make_github(self) -> None:
-        """GitHub's repository, bare, with a main of one commit that holds the version pin."""
+    def make_github(self, files: dict | None = None) -> None:
+        """GitHub's repository, bare, with a main of one commit that holds the version pin and the files given."""
         seed = self.root / "seed"
         seed.mkdir()
         self.git("init", "-q", cwd=seed)
@@ -268,6 +282,9 @@ class Sandbox:
             {"claude": {"version": CLAUDE}, "codex": {"version": CODEX}, "t3": {"version": "0.1.9"}}))
         (seed / "README.md").write_text("vinculum\n")
         (seed / ".tool-versions").write_text("".join(f"{tool} {version}\n" for tool, version in PINS.items()))
+        for name, text in (files or {}).items():
+            (seed / name).parent.mkdir(parents=True, exist_ok=True)
+            (seed / name).write_text(text)
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", "seed", cwd=seed)
         self.github.parent.mkdir(parents=True)
@@ -278,6 +295,7 @@ class Sandbox:
         seed = self.root / "seed"
         self.git("checkout", "-q", "-b", branch, "main", cwd=seed)
         for name, text in files.items():
+            (seed / name).parent.mkdir(parents=True, exist_ok=True)
             (seed / name).write_text(text)
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", branch, cwd=seed)
@@ -335,7 +353,9 @@ class FakeBroker:
     broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
     connection; drop_push closes a push's connection without an answer. A donor route refuses a request without the
     donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
-    before it answers as itself again; with land, each of those requests acts before its failure answer."""
+    before it answers as itself again; with land, each of those requests acts before its failure answer. A kind=ado
+    token comes for a live claim's issue, as from lend-broker; with ado False, as from a broker without Azure DevOps
+    tokens, only kind=github does."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -369,6 +389,7 @@ class FakeBroker:
         self.max_bundle = None
         self.drop_push = False
         self.minted = 0
+        self.ado = True
         self.lock = threading.Lock()
         broker = self
 
@@ -496,6 +517,14 @@ class FakeBroker:
             return self.usage(int(parts[3]), body)
         if method == "POST" and path == "/v1/donor/token":
             kind, issue = query.get("kind"), query.get("issue")
+            if kind == "ado" and self.ado and issue is not None:
+                if int(issue) not in self.claims:
+                    return 403, {"error": f"no live claim of yours on #{issue}"}
+                with self.lock:
+                    self.minted += 1
+                    token = f"ado-{issue}-{self.minted}"
+                return 201, {"token": token, "expires_at": rfc3339(3600), "scope": "vso.code vso.packaging",
+                             "name": f"lend-broker {REPOSITORY}#{issue} dev"}
             if kind != "github":
                 return 400, {"error": "kind=github is the one token the broker mints"}
             if issue is not None and int(issue) not in self.claims:

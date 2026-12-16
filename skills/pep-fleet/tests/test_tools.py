@@ -637,6 +637,12 @@ class TakeTaskTest(FleetCase):
                          [["mise", "install", worktree, "1"]])
         self.assertTrue(self.box.mise_home("java", PINS["java"]).is_dir())
 
+    def test_a_worktree_without_a_webapps_package_json_gets_no_node_modules_step(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertNotIn("node_modules", text)
+        self.assertEqual([call[0] for call in self.box.calls() if call[0] in ("bun", "cp")], [])
+
     def test_a_failed_toolchain_install_releases_the_claim_with_mises_message(self):
         (self.box.root / "mise-fails").touch()
         text, failed = self.take(issue=7)
@@ -1422,6 +1428,158 @@ class StatusReleaseTest(FleetCase):
         self.assertIn("The local record stays", text)
         self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 4)
         self.assertIsNotNone(pepfleet.read_claim(7))
+
+
+# A main whose webapps workspace has a package.json and a bun.lock, with node_modules ignored as in the checkout.
+WEBAPPS = {"webapps/package.json": '{"name": "webapps"}\n', "webapps/bun.lock": "lock 1\n",
+           ".gitignore": "node_modules/\n"}
+
+
+class NodeModulesTest(FleetCase):
+    """fleet_take_task's step after mise install: the worktree's webapps/node_modules."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.make_github(WEBAPPS)
+        self.box.clone()
+        self.box.fake("docker", "mise", "cp")
+        self.box.docker_up()
+        package = self.box.checkout / "webapps" / "node_modules" / "left-pad"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("module.exports = 1\n")
+        # bun only where mise installs the worktree's pin, so a take that finds it found it through mise.
+        self.box.mise_installed("bun", PINS["bun"])
+        self.box.fake("bun", directory=self.box.mise_home("bun", PINS["bun"]) / "bin")
+        patcher = mock.patch.object(tools, "MACOS_CP", str(self.box.fakes / "cp"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.webapps = self.box.checkout.parent / "work-7-pep-a-tidy-up-of-the-dienste-popup-which" / "webapps"
+
+    def take(self, fleet=None):
+        return (fleet or self.fleet).call("fleet_take_task", {"issue": 7})
+
+    def lock_differs(self):
+        """#7's base branch, whose bun.lock is not the checkout's."""
+        self.broker.bases[7] = "feature/deps"
+        self.box.github_branch("feature/deps", {"webapps/bun.lock": "lock 2\n"})
+
+    def node_line(self, text):
+        return next(line for line in text.splitlines() if line.startswith("node_modules: "))
+
+    def called(self, name):
+        return [call for call in self.box.calls() if call[0] == name]
+
+    def assert_claim_kept(self, text, failed):
+        self.assertFalse(failed, text)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertIn(7, self.broker.claims)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertTrue(self.webapps.parent.is_dir())
+        self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {self.webapps.parent} and say: Run task #7 "
+                                                f"with the `task` skill. Your claim session id is {session_of(7)}.")
+
+    def test_matching_lock_files_clone_the_checkouts_node_modules_with_cp_c_on_macos(self):
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        [cp] = self.called("cp")
+        source = str(self.box.checkout / "webapps" / "node_modules")
+        self.assertEqual(cp[1:4], ["-c", "-R", source])
+        self.assertEqual(Path(cp[4]).name, "node_modules")
+        copied = self.webapps / "node_modules"
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual((copied / "left-pad" / "index.js").read_text(), "module.exports = 1\n")
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+        self.assertEqual(self.called("bun"), [])
+        self.assertEqual([entry for entry in self.broker.seen("POST", "/v1/donor/token")
+                          if entry["query"].get("kind") == "ado"], [])
+        self.assertEqual(self.node_line(text), "node_modules: cloned the checkout's webapps/node_modules, as "
+                                               "webapps/package.json and webapps/bun.lock match it")
+        self.assertIn("toolchain: mise install done in the worktree\nnode_modules: cloned", text)
+
+    def test_matching_lock_files_clone_with_reflink_auto_elsewhere(self):
+        text, failed = self.take(tools.Fleet(self.store, platform="linux"))
+        self.assertFalse(failed, text)
+        [cp] = self.called("cp")
+        self.assertEqual(cp[1:4], ["-R", "--reflink=auto", str(self.box.checkout / "webapps" / "node_modules")])
+        self.assertTrue((self.webapps / "node_modules" / "left-pad" / "index.js").is_file())
+        self.assertEqual(self.called("bun"), [])
+
+    def test_a_differing_lock_file_runs_a_frozen_bun_install_with_the_claims_feed_token_in_buns_env_only(self):
+        self.lock_differs()
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(self.called("bun"), [["bun", "install", "--frozen-lockfile", str(self.webapps), None]])
+        self.assertEqual(self.called("cp"), [])
+        [minted] = [entry for entry in self.broker.seen("POST", "/v1/donor/token")
+                    if entry["query"].get("kind") == "ado"]
+        self.assertEqual(minted["query"], {"kind": "ado", "issue": "7"})
+        token = (self.box.root / "bun-token").read_text()
+        self.assertTrue(token.startswith("ado-7-"), token)
+        self.assertNotIn("PDX_FEED_TOKEN", os.environ)
+        self.assertNotIn(token, text)
+        self.assertTrue((self.webapps / "node_modules" / "left-pad").is_dir())
+        self.assertEqual(self.node_line(text), "node_modules: bun install --frozen-lockfile done in webapps/")
+
+    def test_a_checkout_without_node_modules_runs_bun_install(self):
+        shutil.rmtree(self.box.checkout / "webapps" / "node_modules")
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.called("bun")), 1)
+        self.assertEqual(self.called("cp"), [])
+
+    def test_a_failed_clone_is_one_line_leaves_no_node_modules_and_keeps_the_claim(self):
+        (self.box.root / "cp-fails").touch()
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        [line] = [line for line in text.splitlines() if "node_modules" in line]
+        self.assertTrue(line.startswith(f"node_modules: not prepared: {self.box.fakes / 'cp'} -c -R exited 1: cp: "),
+                        line)
+        self.assertIn("No space left on device. Install it in", line)
+        self.assertTrue(line.endswith(f"Install it in {self.webapps} with `PDX_FEED_TOKEN=$(pep-fleet-token ado "
+                                      "--issue 7) bun install --frozen-lockfile`"), line)
+        self.assertFalse(os.path.lexists(self.webapps / "node_modules"))
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+        self.assertEqual(self.called("bun"), [])
+
+    def test_a_failed_bun_install_is_one_line_without_the_token_and_keeps_the_claim(self):
+        self.lock_differs()
+        (self.box.root / "bun-fails").touch()
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        token = (self.box.root / "bun-token").read_text()
+        self.assertTrue(token.startswith("ado-7-"), token)
+        self.assertNotIn(token, text)
+        bun = self.box.mise_home("bun", PINS["bun"]) / "bin" / "bun"
+        self.assertTrue(self.node_line(text).startswith(
+            f"node_modules: not prepared: {bun} install --frozen-lockfile exited 1: error: GET "
+            "https://feed.example.com/@pdx/core - 401 for <token>. Install it in "), text)
+        self.assertFalse(os.path.lexists(self.webapps / "node_modules"))
+
+    def test_no_feed_token_is_one_line_and_keeps_the_claim(self):
+        self.lock_differs()
+        self.broker.ado = False
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: no Azure DevOps token for the package feed: the broker serves no ado token "
+            "yet: kind=github is the one token the broker mints"), text)
+        self.assertEqual(self.called("bun"), [])
+
+    def test_without_bun_the_install_is_one_line_and_keeps_the_claim(self):
+        self.lock_differs()
+        os.unlink(self.box.mise_home("bun", PINS["bun"]) / "bin" / "bun")
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: bun install --frozen-lockfile exited 127: bun is not installed. "), text)
+
+    def test_a_renewed_claim_keeps_the_node_modules_of_its_worktree(self):
+        self.assertFalse(self.take()[1])
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.called("cp")), 1)
+        self.assertEqual(self.node_line(text), "node_modules: the worktree has webapps/node_modules already, which "
+                                               "stays as it is")
 
 
 class RemoveWorktreeTest(FleetCase):
