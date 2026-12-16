@@ -1,4 +1,5 @@
-"""fleet_health, fleet_take_task, fleet_status and fleet_release against the fake broker and the fake GitHub."""
+"""fleet_health, fleet_take_task, fleet_status, fleet_wait and fleet_release against the fake broker and the
+fake GitHub."""
 
 import collections
 import fcntl
@@ -636,6 +637,12 @@ class TakeTaskTest(FleetCase):
         self.assertEqual([call for call in self.box.calls() if call[0] == "mise"],
                          [["mise", "install", worktree, "1"]])
         self.assertTrue(self.box.mise_home("java", PINS["java"]).is_dir())
+
+    def test_a_worktree_without_a_webapps_package_json_gets_no_node_modules_step(self):
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertNotIn("node_modules", text)
+        self.assertEqual([call[0] for call in self.box.calls() if call[0] in ("bun", "cp")], [])
 
     def test_a_failed_toolchain_install_releases_the_claim_with_mises_message(self):
         (self.box.root / "mise-fails").touch()
@@ -1422,6 +1429,483 @@ class StatusReleaseTest(FleetCase):
         self.assertIn("The local record stays", text)
         self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 4)
         self.assertIsNotNone(pepfleet.read_claim(7))
+
+
+# A main whose webapps workspace has a package.json and a bun.lock, with node_modules ignored as in the checkout.
+WEBAPPS = {"webapps/package.json": '{"name": "webapps"}\n', "webapps/bun.lock": "lock 1\n",
+           ".gitignore": "node_modules/\n"}
+
+
+class NodeModulesTest(FleetCase):
+    """fleet_take_task's step after mise install: the worktree's webapps/node_modules."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.make_github(WEBAPPS)
+        self.box.clone()
+        self.box.fake("docker", "mise", "cp")
+        self.box.docker_up()
+        package = self.box.checkout / "webapps" / "node_modules" / "left-pad"
+        package.mkdir(parents=True)
+        (package / "index.js").write_text("module.exports = 1\n")
+        # bun only where mise installs the worktree's pin, so a take that finds it found it through mise.
+        self.box.mise_installed("bun", PINS["bun"])
+        self.box.fake("bun", directory=self.box.mise_home("bun", PINS["bun"]) / "bin")
+        patcher = mock.patch.object(tools, "MACOS_CP", str(self.box.fakes / "cp"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.webapps = self.box.checkout.parent / "work-7-pep-a-tidy-up-of-the-dienste-popup-which" / "webapps"
+
+    def take(self, fleet=None):
+        return (fleet or self.fleet).call("fleet_take_task", {"issue": 7})
+
+    def lock_differs(self):
+        """#7's base branch, whose bun.lock is not the checkout's."""
+        self.broker.bases[7] = "feature/deps"
+        self.box.github_branch("feature/deps", {"webapps/bun.lock": "lock 2\n"})
+
+    def node_line(self, text):
+        return next(line for line in text.splitlines() if line.startswith("node_modules: "))
+
+    def called(self, name):
+        return [call for call in self.box.calls() if call[0] == name]
+
+    def assert_claim_kept(self, text, failed):
+        self.assertFalse(failed, text)
+        self.assertIsNotNone(pepfleet.read_claim(7))
+        self.assertIn(7, self.broker.claims)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertTrue(self.webapps.parent.is_dir())
+        self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {self.webapps.parent} and say: Run task #7 "
+                                                f"with the `task` skill. Your claim session id is {session_of(7)}.")
+
+    def test_matching_lock_files_clone_the_checkouts_node_modules_with_cp_c_on_macos(self):
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        [cp] = self.called("cp")
+        source = str(self.box.checkout / "webapps" / "node_modules")
+        self.assertEqual(cp[1:4], ["-c", "-R", source])
+        self.assertEqual(Path(cp[4]).name, "node_modules")
+        copied = self.webapps / "node_modules"
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual((copied / "left-pad" / "index.js").read_text(), "module.exports = 1\n")
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+        self.assertEqual(self.called("bun"), [])
+        self.assertEqual([entry for entry in self.broker.seen("POST", "/v1/donor/token")
+                          if entry["query"].get("kind") == "ado"], [])
+        self.assertEqual(self.node_line(text), "node_modules: cloned the checkout's webapps/node_modules, as "
+                                               "webapps/package.json and webapps/bun.lock match it")
+        self.assertIn("toolchain: mise install done in the worktree\nnode_modules: cloned", text)
+
+    def test_matching_lock_files_clone_with_reflink_auto_elsewhere(self):
+        text, failed = self.take(tools.Fleet(self.store, platform="linux"))
+        self.assertFalse(failed, text)
+        [cp] = self.called("cp")
+        self.assertEqual(cp[1:4], ["-R", "--reflink=auto", str(self.box.checkout / "webapps" / "node_modules")])
+        self.assertTrue((self.webapps / "node_modules" / "left-pad" / "index.js").is_file())
+        self.assertEqual(self.called("bun"), [])
+
+    def test_a_differing_lock_file_runs_a_frozen_bun_install_with_the_claims_feed_token_in_buns_env_only(self):
+        self.lock_differs()
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(self.called("bun"), [["bun", "install", "--frozen-lockfile", str(self.webapps), None]])
+        self.assertEqual(self.called("cp"), [])
+        [minted] = [entry for entry in self.broker.seen("POST", "/v1/donor/token")
+                    if entry["query"].get("kind") == "ado"]
+        self.assertEqual(minted["query"], {"kind": "ado", "issue": "7"})
+        token = (self.box.root / "bun-token").read_text()
+        self.assertTrue(token.startswith("ado-7-"), token)
+        self.assertNotIn("PDX_FEED_TOKEN", os.environ)
+        self.assertNotIn(token, text)
+        self.assertTrue((self.webapps / "node_modules" / "left-pad").is_dir())
+        self.assertEqual(self.node_line(text), "node_modules: bun install --frozen-lockfile done in webapps/")
+
+    def test_a_checkout_without_node_modules_runs_bun_install(self):
+        shutil.rmtree(self.box.checkout / "webapps" / "node_modules")
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.called("bun")), 1)
+        self.assertEqual(self.called("cp"), [])
+
+    def test_a_failed_clone_is_one_line_leaves_no_node_modules_and_keeps_the_claim(self):
+        (self.box.root / "cp-fails").touch()
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        [line] = [line for line in text.splitlines() if "node_modules" in line]
+        self.assertTrue(line.startswith(f"node_modules: not prepared: {self.box.fakes / 'cp'} -c -R exited 1: cp: "),
+                        line)
+        self.assertIn("No space left on device. Install it in", line)
+        self.assertTrue(line.endswith(f"Install it in {self.webapps} with `PDX_FEED_TOKEN=$(pep-fleet-token ado "
+                                      "--issue 7) bun install --frozen-lockfile`"), line)
+        self.assertFalse(os.path.lexists(self.webapps / "node_modules"))
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+        self.assertEqual(self.called("bun"), [])
+
+    def test_a_failed_bun_install_is_one_line_without_the_token_and_keeps_the_claim(self):
+        self.lock_differs()
+        (self.box.root / "bun-fails").touch()
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        token = (self.box.root / "bun-token").read_text()
+        self.assertTrue(token.startswith("ado-7-"), token)
+        self.assertNotIn(token, text)
+        bun = self.box.mise_home("bun", PINS["bun"]) / "bin" / "bun"
+        self.assertTrue(self.node_line(text).startswith(
+            f"node_modules: not prepared: {bun} install --frozen-lockfile exited 1: error: GET "
+            "https://feed.example.com/@pdx/core - 401 for <token>. Install it in "), text)
+        self.assertFalse(os.path.lexists(self.webapps / "node_modules"))
+
+    def test_no_feed_token_is_one_line_and_keeps_the_claim(self):
+        self.lock_differs()
+        self.broker.ado = False
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: no Azure DevOps token for the package feed: the broker serves no ado token "
+            "yet: kind=github is the one token the broker mints"), text)
+        self.assertEqual(self.called("bun"), [])
+
+    def test_without_bun_the_install_is_one_line_and_keeps_the_claim(self):
+        self.lock_differs()
+        os.unlink(self.box.mise_home("bun", PINS["bun"]) / "bin" / "bun")
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: bun install --frozen-lockfile exited 127: bun is not installed. "), text)
+
+    def test_a_clone_that_finds_node_modules_made_meanwhile_leaves_them(self):
+        real = tools.run
+
+        def run(argv, *args, **kwargs):  # a bun install of the developer's finishes while the copy runs
+            result = real(argv, *args, **kwargs)
+            if argv[0] == tools.MACOS_CP:
+                (self.webapps / "node_modules" / "theirs").mkdir(parents=True)
+                (self.webapps / "node_modules" / "theirs" / "index.js").write_text("2\n")
+            return result
+
+        with mock.patch.object(tools, "run", run):
+            text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            f"node_modules: not prepared: copied, but not moved to {self.webapps / 'node_modules'}: "), text)
+        self.assertEqual((self.webapps / "node_modules" / "theirs" / "index.js").read_text(), "2\n")
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+
+    def test_a_webapps_the_take_cannot_read_fails_no_take(self):
+        self.assertFalse(self.take()[1])  # a worktree an earlier claim left, taken again as a new claim
+        pepfleet.forget_claim(7)
+        self.broker.claims.discard(7)
+        self.webapps.chmod(0o600)
+        self.addCleanup(self.webapps.chmod, 0o755)
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertNotIn("node_modules", text)
+
+    def test_a_multiline_error_is_one_line(self):
+        self.lock_differs()
+        get = self.store.get
+
+        def token(kind, issue=None):
+            if kind == "ado":
+                raise pepfleet.FleetError("<html>\n<title>502 Bad Gateway</title>\n</html>")
+            return get(kind, issue)
+
+        with mock.patch.object(self.store, "get", token):
+            text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: no Azure DevOps token for the package feed: <html> <title>502 Bad "
+            f"Gateway</title> </html>. Install it in {self.webapps} with "), text)
+
+    def test_a_renewed_claim_keeps_the_node_modules_of_its_worktree(self):
+        self.assertFalse(self.take()[1])
+        text, failed = self.take()
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.called("cp")), 1)
+        self.assertEqual(self.node_line(text), "node_modules: the worktree has webapps/node_modules already, which "
+                                               "stays as it is")
+
+
+class RemoveWorktreeTest(FleetCase):
+    """fleet_release with remove_worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("docker", "mise")
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.record = pepfleet.read_claim(7)
+        self.worktree = Path(self.record["worktree"])
+        self.branch = self.record["branch"]
+
+    def release(self, **arguments):
+        return self.fleet.call("fleet_release", {"issue": 7, **arguments})
+
+    def has_branch(self):
+        return tools.git(self.box.checkout, "rev-parse", "--verify", "-q", f"refs/heads/{self.branch}",
+                         check=False).returncode == 0
+
+    def commit(self, name):
+        (self.worktree / name).write_text(f"{name}\n")
+        self.box.git("add", name, cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", name, cwd=self.worktree)
+        return self.box.git("rev-parse", "HEAD", cwd=self.worktree)
+
+    def to_github(self, ref):
+        """The worktree's branch on GitHub as ref, as a push would put it there."""
+        self.box.git("-C", str(self.box.github), "fetch", "-q", str(self.worktree), f"{self.branch}:{ref}")
+
+    def assert_released(self, text, failed):
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.key_file(7).exists())
+
+    def assert_removed(self, text, failed):
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"removed the worktree {self.worktree} and its branch {self.branch}")
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(self.has_branch())
+        self.assertNotIn(str(self.worktree), self.box.git("worktree", "list", "--porcelain", cwd=self.box.checkout))
+
+    def assert_stays(self, text, failed, why):
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays, as {why}")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_remove_worktree_false_keeps_the_worktree_and_says_how_to_remove_it(self):
+        text, failed = self.release(remove_worktree=False)
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays: remove it with `git worktree "
+                                                "remove` once you no longer need it")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_clean_worktree_on_origins_commits_goes_with_its_branch(self):
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_an_ignored_node_modules_keeps_no_worktree(self):
+        (self.box.checkout / ".git" / "info" / "exclude").write_text("node_modules/\n")
+        (self.worktree / "webapps" / "node_modules" / "left-pad").mkdir(parents=True)
+        (self.worktree / "webapps" / "node_modules" / "left-pad" / "index.js").write_text("1\n")
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_a_worktree_with_a_changed_and_an_untracked_file_stays_and_says_how_many(self):
+        (self.worktree / "README.md").write_text("changed\n")
+        (self.worktree / "notes.txt").write_text("mine\n")
+        self.assert_stays(*self.release(remove_worktree=True), "git status lists 2 changed or untracked paths in it")
+        self.assertEqual((self.worktree / "notes.txt").read_text(), "mine\n")
+
+    def test_a_worktree_with_commits_on_no_branch_of_origin_stays_and_says_how_many(self):
+        self.commit("one.txt")
+        self.commit("two.txt")
+        self.assert_stays(*self.release(remove_worktree=True), "2 commits of its HEAD are on no branch of origin")
+
+    def test_a_branch_pushed_since_the_last_fetch_counts_as_pushed(self):
+        self.commit("one.txt")
+        self.to_github(f"refs/heads/{self.branch}")
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_a_branch_merged_into_the_base_and_deleted_on_origin_counts_as_pushed(self):
+        sha = self.commit("one.txt")
+        self.to_github(f"refs/heads/{self.branch}")
+        self.box.git("fetch", "-q", "origin", cwd=self.box.checkout)
+        self.box.git("-C", str(self.box.github), "update-ref", "refs/heads/main", sha)
+        self.box.git("-C", str(self.box.github), "update-ref", "-d", f"refs/heads/{self.branch}")
+        self.assert_removed(*self.release(remove_worktree=True))
+        self.assertEqual(tools.git(self.box.checkout, "rev-parse", "--verify", "-q",
+                                   f"refs/remotes/origin/{self.branch}", check=False).returncode, 1)
+
+    def test_a_commit_made_after_the_check_keeps_the_branch_and_the_commit(self):
+        real = tools.git
+
+        def git(directory, *args, **kwargs):  # a session in the worktree commits as the removal starts
+            if args[:2] == ("worktree", "remove"):
+                self.late = self.commit("late.txt")
+            return real(directory, *args, **kwargs)
+
+        with mock.patch.object(tools, "git", git):
+            text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"removed the worktree {self.worktree}; its branch {self.branch} stays, as git update-ref -d failed: "),
+            text)
+        self.assertEqual(self.box.git("rev-parse", f"refs/heads/{self.branch}", cwd=self.box.checkout), self.late)
+
+    def test_a_worktree_a_new_claim_took_during_the_release_stays(self):
+        real = tools.git
+
+        def git(directory, *args, **kwargs):  # a take in another session reuses the worktree meanwhile
+            result = real(directory, *args, **kwargs)
+            if args[:1] == ("fetch",):
+                pepfleet.write_claim({**self.record, "session": "the new claim's"})
+            return result
+
+        with mock.patch.object(tools, "git", git):
+            text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays, as a new claim on #7 holds it")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_worktree_on_another_branch_stays_with_both_branches(self):
+        self.box.git("switch", "-q", "-c", "maintenance", "origin/main", cwd=self.worktree)
+        self.assert_stays(*self.release(remove_worktree=True),
+                          f"it is on maintenance, not on the claim's branch {self.branch}")
+        self.assertEqual(self.box.git("branch", "--list", "maintenance", cwd=self.box.checkout).strip("* +"),
+                         "maintenance")
+
+    def test_a_worktree_with_a_detached_head_stays(self):
+        self.box.git("switch", "-q", "--detach", cwd=self.worktree)
+        self.assert_stays(*self.release(remove_worktree=True),
+                          f"its HEAD is detached, not on the claim's branch {self.branch}")
+
+    def test_a_removal_git_refuses_keeps_the_worktree_and_the_release(self):
+        self.box.git("worktree", "lock", "--reason", "in use", str(self.worktree), cwd=self.box.checkout)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"the worktree {self.worktree} stays, as git worktree remove failed: fatal: cannot remove a locked "
+            "working tree"), text)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_fetch_that_fails_keeps_the_worktree(self):
+        self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"the worktree {self.worktree} stays, as without a fetch it is not known whether its commits are on "
+            "origin: fatal: '/nonexistent/vinculum.git' does not appear to be a git repository"), text)
+        self.assertTrue(self.worktree.is_dir())
+
+    def test_a_worktree_that_is_gone_is_named(self):
+        shutil.rmtree(self.worktree)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"no worktree removed: {self.worktree} is gone")
+
+    def test_a_claim_the_broker_no_longer_holds_still_has_its_worktree_removed(self):
+        self.broker.claims.discard(7)
+        text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertIn("the broker holds no claim of yours on #7", text)
+        self.assertEqual(text.splitlines()[-1], f"removed the worktree {self.worktree} and its branch {self.branch}")
+        self.assertFalse(self.worktree.exists())
+
+    def test_a_release_without_a_record_names_no_worktree_to_remove(self):
+        pepfleet.forget_claim(7)
+        text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines()[-1],
+                         "no worktree removed: this machine has no record of the claim's worktree")
+        self.assertTrue(self.worktree.is_dir())
+
+    def test_remove_worktree_is_true_or_false(self):
+        text, failed = self.release(remove_worktree="yes")
+        self.assertTrue(failed)
+        self.assertEqual(text, "remove_worktree is true or false")
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+
+
+class WaitTest(FleetCase):
+    """fleet_wait on the claim records of this machine."""
+
+    def hold(self, *issues, **fields):
+        for issue in issues:
+            pepfleet.write_claim({"issue": issue, "branch": f"{issue}-task",
+                                  "worktree": str(self.box.root / f"work-{issue}-task"), **fields})
+
+    def later(self, action, seconds=0.3):
+        timer = threading.Timer(seconds, action)
+        timer.start()
+        self.addCleanup(timer.join)
+
+    def wait(self, **arguments):
+        started = time.monotonic()
+        text, failed = self.fleet.call("fleet_wait", arguments)
+        self.assertFalse(failed, text)
+        return text.splitlines(), time.monotonic() - started
+
+    def test_a_claim_py_release_the_hook_notes_ends_the_wait_with_its_stopped_text(self):
+        self.hold(7)
+        at = stamp(time.time() - 60)
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(self.box.root),
+                 "tool_input": {"command": RELEASE},
+                 "tool_response": {"stdout": f"#7: the lend broker released the claim at {at}\n"
+                                             f"{FakeBroker.RELEASED.format(n=7)}\n"}}
+        self.later(lambda: run_hook(event))
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, [f"#7 stopped: claim.py release released it at {at}"])
+        self.assertLess(took, 20)
+
+    def test_a_deleted_record_ends_the_wait(self):
+        self.hold(7)
+        self.later(lambda: pepfleet.forget_claim(7))
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, ["#7 stopped: its record is gone"])
+        self.assertLess(took, 20)
+
+    def test_one_of_several_claims_stopping_ends_the_wait_and_names_the_ones_still_held(self):
+        self.hold(7, 9, 11)
+        self.later(lambda: pepfleet.write_claim({**pepfleet.read_claim(9), "stopped": "#9 is not your claim"}))
+        lines, _ = self.wait(issues=[7, 9, 11], timeout=30)
+        self.assertEqual(lines, ["#9 stopped: #9 is not your claim", "still held: #7, #11"])
+
+    def test_the_wait_ends_at_its_timeout_when_no_claim_stops(self):
+        self.hold(7, 9)
+        lines, took = self.wait(issues=[7, 9, 7], timeout=1)
+        self.assertEqual(lines, ["none of #7, #9 stopped within 1 s"])
+        self.assertGreaterEqual(took, 1)
+        self.assertLess(took, 5)
+        lines, _ = self.wait(issues=[9], timeout=1)
+        self.assertEqual(lines, ["#9 did not stop within 1 s"])
+
+    def test_without_a_timeout_the_wait_lasts_the_default(self):
+        self.hold(7)
+        with mock.patch.object(tools, "WAIT_SECONDS", 1):
+            lines, took = self.wait(issues=[7])
+        self.assertEqual(lines, ["#7 did not stop within 1 s"])
+        self.assertLess(took, 5)
+
+    def test_a_timeout_above_the_cap_is_cut_to_the_cap_and_the_answer_says_so(self):
+        self.hold(7)
+        with mock.patch.object(tools, "WAIT_CAP", 1):
+            lines, took = self.wait(issues=[7], timeout=5)
+        self.assertEqual(lines, ["timeout: 5 s is above the cap of 1 s, so the wait lasted 1 s at most",
+                                 "#7 did not stop within 1 s"])
+        self.assertLess(took, 4)
+
+    def test_the_default_wait_is_300_s_and_its_cap_600_s(self):
+        self.assertEqual((tools.WAIT_SECONDS, tools.WAIT_CAP), (300, 600))
+        [schema] = [tool["inputSchema"] for tool in tools.TOOLS if tool["name"] == "fleet_wait"]
+        self.assertIn("300 by default, 600 at most", schema["properties"]["timeout"]["description"])
+
+    def test_a_claim_stopped_before_the_call_answers_at_once(self):
+        self.hold(7, stopped="released at 2026-12-16T09:00:00Z")
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, ["#7 stopped: released at 2026-12-16T09:00:00Z"])
+        self.assertLess(took, 5)
+
+    def test_an_issue_this_machine_holds_no_claim_on_answers_at_once(self):
+        self.hold(7)
+        lines, took = self.wait(issues=[7, 8], timeout=30)
+        self.assertEqual(lines, ["#8: this machine holds no claim on it", "still held: #7"])
+        self.assertLess(took, 5)
+
+    def test_the_arguments_are_checked(self):
+        issues = "issues is a list of issue numbers, as [7, 9]"
+        timeout = "timeout is a whole number of seconds, 1 or more"
+        for arguments, error in (({}, issues), ({"issues": []}, issues), ({"issues": 7}, issues),
+                                 ({"issues": ["7"]}, issues), ({"issues": [True]}, issues), ({"issues": [0]}, issues),
+                                 ({"issues": [7], "timeout": 0}, timeout), ({"issues": [7], "timeout": "5"}, timeout),
+                                 ({"issues": [7], "timeout": True}, timeout),
+                                 ({"issues": [7], "timeout": 1.5}, timeout)):
+            self.assertEqual(self.fleet.call("fleet_wait", arguments), (error, True), arguments)
 
 
 if __name__ == "__main__":

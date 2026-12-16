@@ -12,6 +12,7 @@ own, so the handshake never waits on the broker.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -31,8 +32,11 @@ from pepfleet import BrokerError, FleetError  # noqa: E402
 # Newest first: an initialize naming one of these gets it back, any other the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = ("Tools for taking PEP fleet tasks on this machine through the fleet's broker: fleet_setup once, "
-                "fleet_health to check, fleet_take_task to claim a task and make its worktree, fleet_status and "
-                "fleet_release.")
+                "fleet_health to check, fleet_take_task to claim a task and make its worktree, fleet_status, "
+                "fleet_wait to wait until a held claim stops, and fleet_release.")
+# Tools that read this machine's claim records only and run beside the others: under the tool lock, a fleet_wait
+# would hold up every other call of the session for its whole wait.
+UNLOCKED = frozenset({"fleet_wait"})
 
 
 def log(text: str) -> None:
@@ -162,8 +166,8 @@ def error(id_, code: int, message: str) -> dict:
 
 
 class Server:
-    """The MCP side: initialize, ping, tools/list and tools/call. A tool runs in a thread of its own, one at a time,
-    so a ping is answered while a clone runs."""
+    """The MCP side: initialize, ping, tools/list and tools/call. A tool runs in a thread of its own, one at a time
+    but for the UNLOCKED ones, so a ping is answered while a clone runs."""
 
     def __init__(self, fleet: tools.Fleet):
         self.fleet = fleet
@@ -224,7 +228,7 @@ class Server:
     def call(self, id_, params: dict) -> None:
         name = params["name"]
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        with self._tool:
+        with contextlib.nullcontext() if name in UNLOCKED else self._tool:
             try:
                 text, failed = self.fleet.call(name, arguments)
             except Exception as failure:  # a tool's failure is its result, never the server's end

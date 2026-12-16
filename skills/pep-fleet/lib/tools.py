@@ -1,4 +1,4 @@
-"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status and fleet_release.
+"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait and fleet_release.
 
 Each tool returns its text and whether it failed. The rules with substance (who may take which task, how a task
 runs) live in the broker and in the checkout's own skills; these tools only set the machine up and hand over.
@@ -74,6 +74,16 @@ ADO_URLS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"(?P<repo>[^/]+)",
 ))
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
+# The worktree's package workspace, whose node_modules a take prepares, and how long its clone or install may take.
+WEBAPPS = "webapps"
+NODE_MODULES_SECONDS = 900
+# macOS's own cp, for its -c (clonefile): a GNU cp ahead on PATH reads -c as --preserve=context.
+MACOS_CP = "/bin/cp"
+# fleet_wait's wait when the call names none, the longest it waits, and how often it reads the claim records. Calls
+# of this order are known to last: fleet_release holds one for pepfleet.RELEASE_SECONDS.
+WAIT_SECONDS = 300
+WAIT_CAP = 600
+WAIT_POLL = 2
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -101,9 +111,9 @@ TOOLS = [
                     "reach pass.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
-     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed: "
-                    "the next free one for the capabilities fleet_health lists, a named issue, or the next free one "
-                    "under a feature.",
+     "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed "
+                    "and its webapps/node_modules prepared: the next free one for the capabilities fleet_health "
+                    "lists, a named issue, or the next free one under a feature.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "issue": {"type": "integer", "minimum": 1, "description": "The issue to take."},
          "feature": {"type": "integer", "minimum": 1,
@@ -112,12 +122,27 @@ TOOLS = [
      "description": "Who the broker sees, where it is, the claims this machine holds with their worktree and SSH "
                     "key, and the usage reports still to send.",
      "inputSchema": _NONE},
+    {"name": "fleet_wait",
+     "description": "Wait until one of the named claims this machine holds stops: its record gains stopped, as "
+                    "after the task skill's claim.py release or a renewal the broker refused, or its record goes, as "
+                    "after fleet_release. Answers which claims stopped and why, or that none did within the timeout. "
+                    "A named issue this machine holds no claim on answers at once.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issues"], "properties": {
+         "issues": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1},
+                    "description": "The claimed issues to wait on, as [7, 9]."},
+         "timeout": {"type": "integer", "minimum": 1,
+                     "description": f"Seconds to wait at most: {WAIT_SECONDS} by default, {WAIT_CAP} at most."}}}},
     {"name": "fleet_release",
      "description": "Release a claim: the broker drops it and says who goes on with the issue, its SSH key pair "
                     "and local record go, and the Claude usage of the sessions that began in its worktree goes to the "
-                    "broker. The worktree stays.",
+                    "broker. The worktree stays unless remove_worktree is true and it is clean and pushed.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issue"], "properties": {
-         "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."}}}},
+         "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."},
+         "remove_worktree": {"type": "boolean",
+                             "description": "Also remove the claim's worktree with git worktree remove, and its "
+                                            "local branch, when git status lists nothing in it, it is on the "
+                                            "claim's branch and every commit of its HEAD is on a branch of origin; "
+                                            "otherwise the answer says why it stays."}}}},
 ]
 NAMES = {tool["name"] for tool in TOOLS}
 
@@ -129,6 +154,31 @@ def _number(arguments: dict, key: str, required: bool = False) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FleetError(f"{key} is an issue number")
     return value
+
+
+def _issues(arguments: dict) -> list:
+    """The issue numbers of fleet_wait's issues, each once, in their order."""
+    value = arguments.get("issues")
+    if not isinstance(value, list) or not value or \
+            any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in value):
+        raise FleetError("issues is a list of issue numbers, as [7, 9]")
+    return list(dict.fromkeys(value))
+
+
+def _seconds(arguments: dict, key: str) -> int | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise FleetError(f"{key} is a whole number of seconds, 1 or more")
+    return value
+
+
+def _flag(arguments: dict, key: str) -> bool:
+    value = arguments.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise FleetError(f"{key} is true or false")
+    return bool(value)
 
 
 def slug(title: str) -> str:
@@ -203,6 +253,11 @@ def git_fatal(result) -> str | None:
     return next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
 
 
+def git_reason(result) -> str:
+    """Why a git command failed, in one line: its fatal line, else its last line."""
+    return git_fatal(result) or failure(result)
+
+
 def branch_of(directory: Path) -> str:
     """The branch checked out in directory, "" for a detached HEAD."""
     return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
@@ -245,8 +300,10 @@ class Fleet:
                 return self.take_task(_number(arguments, "issue"), _number(arguments, "feature"))
             if name == "fleet_status":
                 return self.status()
+            if name == "fleet_wait":
+                return self.wait(_issues(arguments), _seconds(arguments, "timeout"))
             if name == "fleet_release":
-                return self.release(_number(arguments, "issue", required=True))
+                return self.release(_number(arguments, "issue", required=True), _flag(arguments, "remove_worktree"))
         except FleetError as error:
             return str(error), True
         return f"unknown tool: {name}", True
@@ -798,6 +855,7 @@ class Fleet:
         why = mise_install(mise, worktree, INSTALL_SECONDS, brew_bins())
         if why:
             raise FleetError(f"no toolchain in {worktree}: {why}")
+        modules = self._node_modules(checkout, worktree, mise, issue)
         key = pepfleet.key_file(issue)
         if not renewed or not key.exists():
             # A new claim gets a key pair of its own; a renewed one keeps the pair made for it.
@@ -830,7 +888,7 @@ class Fleet:
             named = ", so the branch is named after the issue number alone" if branch == f"{issue}-{slug('')}" else ""
             head.append(f"title: not read ({untitled}){named}")
         head += [f"worktree: {worktree} on {branch}, from {start}",
-                 "toolchain: mise install done in the worktree"]
+                 "toolchain: mise install done in the worktree", *([modules] if modules else [])]
         if released is not None:
             self.store.forget(issue)
             return "\n".join([*head, f"released: #{issue} was released at {released}, while its worktree was being "
@@ -843,6 +901,56 @@ class Fleet:
             "",
             f"Start Claude Code in {worktree} and say: {PROMPT.format(issue=issue, session=session)}",
         ])
+
+    def _node_modules(self, checkout: Path, worktree: Path, mise: str, issue: int) -> str | None:
+        """The take's line on the worktree's webapps/node_modules, None for a worktree without webapps/package.json.
+        One the worktree has already, as a renewed claim's may, stays as it is. Else a copy-on-write clone of the
+        checkout's when package.json and bun.lock match it, or a frozen bun install. A failure is the line and leaves
+        no node_modules of its own, so the claim and its worktree stay and a later install starts clean."""
+        webapps = worktree / WEBAPPS
+        if not os.path.isfile(webapps / "package.json"):  # False, not an error, for a webapps it cannot read
+            return None
+        target = webapps / "node_modules"
+        if os.path.lexists(target):
+            return f"node_modules: the worktree has {WEBAPPS}/node_modules already, which stays as it is"
+        source = checkout / WEBAPPS / "node_modules"
+        try:
+            if same_files(checkout / WEBAPPS, webapps, ("package.json", "bun.lock")) and source.is_dir() \
+                    and not source.is_symlink():
+                done = (f"cloned the checkout's {WEBAPPS}/node_modules, as {WEBAPPS}/package.json and "
+                        f"{WEBAPPS}/bun.lock match it")
+                why = clone_tree(source, target, self.platform)
+            else:
+                done = f"bun install --frozen-lockfile done in {WEBAPPS}/"
+                why = self._bun_install(mise, webapps, issue)
+        except Exception as error:  # this step fails no take
+            why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
+        if why is None:
+            return f"node_modules: {done}"
+        why = " ".join(why.split())  # one line, whatever the broker's or a tool's error text holds
+        return (f"node_modules: not prepared: {why}. Install it in {webapps} with "
+                f"`PDX_FEED_TOKEN=$(pep-fleet-token ado --issue {issue}) bun install --frozen-lockfile`")
+
+    def _bun_install(self, mise: str, webapps: Path, issue: int) -> str | None:
+        """`bun install --frozen-lockfile` in webapps with the claim's Azure DevOps token for the package feed, which
+        lives in bun's environment alone: None, or why it failed. A failed install leaves no node_modules."""
+        try:
+            token = self.store.get("ado", issue)["token"]
+        except FleetError as error:
+            return f"no Azure DevOps token for the package feed: {error}"
+        listed = run([mise, "bin-paths"], cwd=str(webapps), timeout=60, extra_path=brew_bins())
+        if listed.returncode:
+            return mise_failure(listed)
+        # The tools the worktree pins ahead of PATH, as the toolchain hook puts them: bun, and the node its scripts run.
+        bins = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+        path = os.pathsep.join([*bins, pepfleet.tool_env(brew_bins())["PATH"]])
+        result = run(["bun", "install", "--frozen-lockfile"], cwd=str(webapps), timeout=NODE_MODULES_SECONDS,
+                     extra_env={"PATH": path, "PDX_FEED_TOKEN": token})
+        if not result.returncode:
+            return None
+        # Only after bun ran: a clone leaves nothing at node_modules, and what is there then is not the step's.
+        shutil.rmtree(webapps / "node_modules", ignore_errors=True)
+        return failure(result).replace(token, "<token>")
 
     def _issue(self, issue: int) -> tuple:
         """The issue's title and URL from GitHub, with the claim's token."""
@@ -870,7 +978,7 @@ class Fleet:
         if branch_of(checkout) == "main" and dirty.returncode == 0 and not dirty.stdout.strip():
             git(checkout, "merge", "--ff-only", "--quiet", "origin/main", check=False)
 
-    # --- fleet_status and fleet_release ------------------------------------------------------------------------
+    # --- fleet_status, fleet_wait and fleet_release -------------------------------------------------------------
 
     def status(self) -> tuple:
         lines = []
@@ -898,7 +1006,44 @@ class Fleet:
                 + (f" ({window['error']})" if window.get("error") else "") for window in due))
         return "\n".join(lines), False
 
-    def release(self, issue: int) -> tuple:
+    @staticmethod
+    def wait(issues: list, timeout: int | None) -> tuple:
+        """Wait until one of the issues' claims stops: its record gains stopped, which the renew hook writes after a
+        claim.py release or a refused renewal, or the record goes, as fleet_release deletes it. An issue without a
+        record, or with a stopped one, when the call starts ends the wait at once. Reads the records only, so the
+        server runs it beside the other tools."""
+        asked = WAIT_SECONDS if timeout is None else timeout
+        seconds = min(asked, WAIT_CAP)
+        lines = [f"timeout: {asked} s is above the cap of {WAIT_CAP} s, so the wait lasted {WAIT_CAP} s at most"] \
+            if asked > WAIT_CAP else []
+        deadline = time.monotonic() + seconds
+        first = True
+        while True:
+            stopped = {}
+            for issue in issues:
+                record = pepfleet.read_claim(issue)
+                if record is None:
+                    stopped[issue] = (f"#{issue}: this machine holds no claim on it" if first
+                                      else f"#{issue} stopped: its record is gone")
+                elif record.get("stopped"):
+                    stopped[issue] = f"#{issue} stopped: {record['stopped']}"
+            left = deadline - time.monotonic()
+            if stopped or left <= 0:
+                break
+            first = False
+            time.sleep(min(WAIT_POLL, left))
+        if stopped:
+            lines.extend(stopped.values())
+            held = [f"#{issue}" for issue in issues if issue not in stopped]
+            if held:
+                lines.append("still held: " + ", ".join(held))
+        else:
+            names = ", ".join(f"#{issue}" for issue in issues)
+            lines.append(f"none of {names} stopped within {seconds} s" if len(issues) > 1
+                         else f"{names} did not stop within {seconds} s")
+        return "\n".join(lines), False
+
+    def release(self, issue: int, remove_worktree: bool) -> tuple:
         record = pepfleet.read_claim(issue) or {}
         answer = {}
         try:
@@ -929,7 +1074,9 @@ class Fleet:
         else:
             lines.append("usage: not reported: the broker keeps no window for this claim, as for one taken before "
                          "it kept them, and would refuse a report")
-        if record.get("worktree"):
+        if remove_worktree:
+            lines.append(remove_worktree_of(record))
+        elif record.get("worktree"):
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
@@ -965,6 +1112,93 @@ def mise_failure(result) -> str:
     if not errors:
         return failure(result)
     return f"mise {' '.join(str(part) for part in result.args[1:3])} exited {result.returncode}: {errors[0]}"
+
+
+def counted(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def remove_worktree_of(record: dict) -> str:
+    """fleet_release's line on the claim's worktree when asked to remove it. A clean worktree, where git status lists
+    nothing, untracked files counted and ignored ones not, on the claim's branch, whose HEAD is on origin after a
+    fetch, goes with git worktree remove and then its branch, at the commit checked. Anything else keeps it, and the
+    line says why."""
+    worktree = record.get("worktree")
+    if not isinstance(worktree, str) or not worktree:
+        return "no worktree removed: this machine has no record of the claim's worktree"
+    path = Path(worktree)
+    if not path.is_dir():
+        return f"no worktree removed: {worktree} is gone"
+    stays = f"the worktree {worktree} stays"
+    changed = git(path, "--no-optional-locks", "status", "--porcelain", check=False)
+    if changed.returncode:
+        return f"{stays}, as git status failed there: {git_reason(changed)}"
+    paths = len(changed.stdout.splitlines())
+    if paths:
+        return f"{stays}, as git status lists {counted(paths, 'changed or untracked path')} in it"
+    branch, current = record.get("branch"), branch_of(path)
+    if not isinstance(branch, str) or not branch or current != branch:
+        on = f"it is on {current}" if current else "its HEAD is detached"
+        return f"{stays}, as {on}, not on the claim's branch {branch}"
+    checkout = Path(record.get("checkout") or pepfleet.checkout_path())
+    # Fetched as fleet_take_task fetches, with the checkout's own credentials: a pushed branch, or one a merged pull
+    # request brought into the base branch, is then on origin.
+    fetched = git(checkout, "fetch", "--prune", "--quiet", "origin", check=False)
+    if fetched.returncode:
+        return f"{stays}, as without a fetch it is not known whether its commits are on origin: {git_reason(fetched)}"
+    head = git(path, "rev-parse", "--verify", "-q", "HEAD", check=False)
+    sha = head.stdout.strip()
+    ahead = git(path, "rev-list", "--count", sha, "--not", "--remotes=origin", check=False) if sha else head
+    if head.returncode or ahead.returncode or not ahead.stdout.strip().isdigit():
+        return f"{stays}, as git rev-list failed there: {git_reason(ahead)}"
+    commits = int(ahead.stdout)
+    if commits:
+        return f"{stays}, as {counted(commits, 'commit')} of its HEAD {'is' if commits == 1 else 'are'} on no " \
+               "branch of origin"
+    # A take of the issue since the release may have found this worktree and made it its own.
+    again = pepfleet.read_claim(record["issue"]) if isinstance(record.get("issue"), int) else None
+    if again and again.get("worktree") == worktree:
+        return f"{stays}, as a new claim on #{record['issue']} holds it"
+    # Without --force, so git refuses a worktree that changed since the check.
+    removed = git(checkout, "worktree", "remove", worktree, check=False)
+    if removed.returncode:
+        return f"{stays}, as git worktree remove failed: {git_reason(removed)}"
+    # Only at the commit checked: a commit made since the check keeps the branch.
+    deleted = git(checkout, "update-ref", "-d", f"refs/heads/{branch}", sha, check=False)
+    if deleted.returncode:
+        return f"removed the worktree {worktree}; its branch {branch} stays, as git update-ref -d failed: " \
+               f"{git_reason(deleted)}"
+    return f"removed the worktree {worktree} and its branch {branch}"
+
+
+def same_files(left: Path, right: Path, names: tuple) -> bool:
+    """Whether each named file is in both directories with the same bytes."""
+    try:
+        return all((left / name).read_bytes() == (right / name).read_bytes() for name in names)
+    except OSError:
+        return False
+
+
+def clone_tree(source: Path, target: Path, platform: str) -> str | None:
+    """Copy the directory source to target copy-on-write where the file system can: clonefile on macOS, reflinks
+    elsewhere. The copy is made beside target and moved there once whole, so one that fails or runs past its time
+    leaves nothing at target. None, or why it failed."""
+    try:
+        temp = Path(tempfile.mkdtemp(prefix=f".{target.name}.pep-fleet-", dir=str(target.parent)))
+    except OSError as error:
+        return f"no copy in {target.parent}: {error.strerror or error}"
+    copy = temp / target.name
+    command = [MACOS_CP, "-c", "-R"] if platform == "darwin" else ["cp", "-R", "--reflink=auto"]
+    try:
+        result = run([*command, str(source), str(copy)], timeout=NODE_MODULES_SECONDS)
+        if result.returncode:
+            return failure(result)
+        os.rename(copy, target)
+    except OSError as error:
+        return f"copied, but not moved to {target}: {error.strerror or error}"
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+    return None
 
 
 def docker_answers(extra_path=()) -> bool:

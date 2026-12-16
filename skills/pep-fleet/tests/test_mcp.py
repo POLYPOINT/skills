@@ -2,12 +2,15 @@
 
 import json
 import os
+import queue
 import stat
 import subprocess
 import sys
+import threading
 import unittest
+from unittest import mock
 
-from tests.support import BIN, FleetCase, ServerProcess, pepfleet
+from tests.support import BIN, FleetCase, ServerProcess, pepfleet, server
 
 VERSION = json.loads((pepfleet.PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
 
@@ -34,15 +37,20 @@ class ServerTest(FleetCase):
         answer = self.server.ask(3, "ping")
         self.assertEqual(answer, {"jsonrpc": "2.0", "id": 3, "result": {}})
 
-    def test_tools_list_names_the_five_tools_with_their_schemas(self):
+    def test_tools_list_names_the_six_tools_with_their_schemas(self):
         tools = self.server.ask(4, "tools/list")["result"]["tools"]
         self.assertEqual([tool["name"] for tool in tools],
-                         ["fleet_setup", "fleet_health", "fleet_take_task", "fleet_status", "fleet_release"])
+                         ["fleet_setup", "fleet_health", "fleet_take_task", "fleet_status", "fleet_wait",
+                          "fleet_release"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
         release = next(tool for tool in tools if tool["name"] == "fleet_release")
         self.assertEqual(release["inputSchema"]["required"], ["issue"])
+        self.assertEqual(release["inputSchema"]["properties"]["remove_worktree"]["type"], "boolean")
+        wait = next(tool for tool in tools if tool["name"] == "fleet_wait")
+        self.assertEqual(wait["inputSchema"]["required"], ["issues"])
+        self.assertEqual(wait["inputSchema"]["properties"]["issues"]["items"], {"type": "integer", "minimum": 1})
         setup = next(tool for tool in tools if tool["name"] == "fleet_setup")
         self.assertEqual(setup["inputSchema"]["properties"]["references"]["additionalProperties"], {"type": "string"})
         self.assertIn("references", setup["description"])
@@ -109,6 +117,51 @@ class ServerTest(FleetCase):
     def test_the_server_removes_its_socket_when_its_input_ends(self):
         self.assertEqual(self.server.stop(), 0)
         self.assertFalse(self.server.socket.exists())
+
+
+class Answers:
+    """The server's stdout, each message it writes put on a queue."""
+
+    def __init__(self):
+        self.messages = queue.Queue()
+
+    def write(self, data: bytes) -> None:
+        self.messages.put(json.loads(data))
+
+    def flush(self) -> None:
+        pass
+
+
+class WaitBesideOtherToolsTest(FleetCase):
+    def call(self, id_, name, arguments):
+        self.server.dispatch({"jsonrpc": "2.0", "id": id_, "method": "tools/call",
+                              "params": {"name": name, "arguments": arguments}})
+
+    def test_a_status_call_is_answered_while_a_wait_runs(self):
+        pepfleet.write_claim({"issue": 7, "branch": "7-task", "worktree": str(self.box.root / "work-7-task")})
+        read, polled = pepfleet.read_claim, threading.Event()
+
+        def read_claim(n):  # the wait's first read, which finds the claim held
+            record = read(n)
+            polled.set()
+            return record
+
+        patcher = mock.patch.object(pepfleet, "read_claim", read_claim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server = server.Server(self.fleet)
+        self.server.out = Answers()
+        self.call(1, "fleet_wait", {"issues": [7], "timeout": 60})
+        self.assertTrue(polled.wait(30))
+        self.call(2, "fleet_status", {})
+        status = self.server.out.messages.get(timeout=30)
+        self.assertEqual(status["id"], 2)
+        self.assertIn("#7 7-task: worktree", status["result"]["content"][0]["text"])
+        pepfleet.forget_claim(7)
+        wait = self.server.out.messages.get(timeout=30)
+        self.assertEqual(wait["id"], 1)
+        self.assertEqual(wait["result"], {"content": [{"type": "text", "text": "#7 stopped: its record is gone"}],
+                                          "isError": False})
 
 
 class NoServerTest(FleetCase):
