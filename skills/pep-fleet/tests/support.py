@@ -397,7 +397,7 @@ class FakeBroker:
         self.runs = {}  # sha -> the record of the claim's pre-flight run of the commit, with the states still to come
         self.run_states = ["passed"]
         self.run_tail = "preflight: frontend-tests FAILED in 31 s\npreflight: red: frontend-tests, in 412 s"
-        self.preflights = []  # each start's issue, base, and the heads and prerequisites of its bundle
+        self.preflights = []  # the heads and prerequisites of each start's bundle
         self.lock = threading.Lock()
         broker = self
 
@@ -636,7 +636,7 @@ class FakeBroker:
             return 200, self.shown(record)
         base = query.get("base") or self.bases.get(n, "main")
         heads, prerequisites = bundle_header(body)
-        self.preflights.append({"issue": n, "base": query.get("base"), "heads": heads, "prerequisites": prerequisites})
+        self.preflights.append({"heads": heads, "prerequisites": prerequisites})
         if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{n}-"):
             return 422, {"error": "the bundle holds one ref, the claim's branch"}
         with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as stream:

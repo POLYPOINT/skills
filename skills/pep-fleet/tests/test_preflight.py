@@ -202,7 +202,7 @@ class PreflightTest(FleetCase):
                     self.assertEqual((text, failed), (f"{directory} is in no worktree of a claim this machine "
                                                       "holds: run fleet_preflight in a Claude Code session started "
                                                       "in the claim's worktree", True))
-        self.assertEqual(self.broker.seen("POST", "/v1/donor/claims/7/preflight"), [])
+        self.assertEqual(self.starts(), [])
         self.assertEqual([entry for entry in self.broker.seen("GET") if "preflight" in entry["path"]], [])
 
     def test_a_worktree_moved_away_from_its_recorded_path_is_found_by_its_push_url(self):
@@ -241,13 +241,13 @@ class PreflightTest(FleetCase):
         self.addCleanup(held.set)
         service = server.Server(self.fleet)
         service.out = Answers()
-        for id_, name, arguments in ((1, "fleet_preflight", {"timeout": 60}), (2, "fleet_status", {})):
-            if id_ == 2:
-                deadline = time.monotonic() + 30
-                while not self.reads(sha) and time.monotonic() < deadline:
-                    time.sleep(0.02)
-            service.dispatch({"jsonrpc": "2.0", "id": id_, "method": "tools/call",
-                              "params": {"name": name, "arguments": arguments}})
+        service.dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "fleet_preflight", "arguments": {"timeout": 60}}})
+        deadline = time.monotonic() + 30
+        while not self.reads(sha) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        service.dispatch({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                          "params": {"name": "fleet_status", "arguments": {}}})
         status = service.out.messages.get(timeout=30)
         self.assertEqual(status["id"], 2)
         held.set()

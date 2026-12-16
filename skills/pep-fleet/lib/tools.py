@@ -86,7 +86,7 @@ WAIT_SECONDS = 300
 WAIT_CAP = 600
 WAIT_POLL = 2
 # fleet_preflight waits as fleet_wait does, as a run may take 90 minutes. The broker's start reads GitHub and picks
-# the machine before it answers; the run is read again every PREFLIGHT_POLL s.
+# the machine before it answers.
 PREFLIGHT_START_SECONDS = 300
 PREFLIGHT_READ_SECONDS = 30
 PREFLIGHT_POLL = 25
@@ -94,7 +94,7 @@ PREFLIGHT_POLL = 25
 # tokens Claude Code takes of a tool's answer by default (MAX_MCP_OUTPUT_TOKENS).
 PREFLIGHT_TAIL = 50
 # A commit id in a refusal's text, which names the claim's run that goes on.
-COMMIT_IN_TEXT = re.compile(r"\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b")
+COMMIT_IN_TEXT = re.compile(rf"\b(?:{pepfleet.SHA.pattern})\b")
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -151,7 +151,7 @@ TOOLS = [
                     "error with the last lines of the run's log, or still running with how to read it again. The "
                     "run checks the commit, not the working tree.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-         "sha": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+         "sha": {"type": "string", "pattern": f"^({pepfleet.SHA.pattern})$",
                  "description": "The full id of a commit whose run to read again instead of starting one, as the "
                                 "answer names it."},
          "timeout": {"type": "integer", "minimum": 1,
@@ -1126,11 +1126,9 @@ class Fleet:
     # --- fleet_preflight ---------------------------------------------------------------------------------------
 
     def preflight(self, sha: str | None, timeout: int | None) -> tuple:
-        """In a claim's worktree with HEAD on the claim's branch: without sha, send a bundle of the branch, as
-        git-remote-pepfleet sends a push's, which starts the broker's run of its tip on the claim's base branch or
-        gets the run the broker holds of that commit; with sha, read the broker's run of that commit. Then read the
-        run again until it ends or the timeout passes. The worktree is the MCP server's directory, the one Claude
-        Code started in. Runs beside the other tools, as fleet_wait does."""
+        """Without sha, send the claim's branch, which starts the broker's run of its tip or gets the run it holds of
+        that commit; with sha, read the run of that commit. Then read the run again until it ends or the timeout
+        passes. The claim's worktree is the MCP server's directory. Runs beside the other tools, as fleet_wait does."""
         seconds, lines = _bounded(timeout)
         deadline = time.monotonic() + seconds
         try:
