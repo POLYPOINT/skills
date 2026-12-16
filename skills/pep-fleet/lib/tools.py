@@ -862,7 +862,12 @@ class Fleet:
                 since = "it was yours before"
                 if retried and not here:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
-                             "attempt may have made it, or a session elsewhere holds it")
+                             "attempt may have made it, or a session elsewhere holds it, whose claim a fleet_release "
+                             "here ends too")
+                elif not here:
+                    since = (f"it was yours before, and with no record of it here a session on "
+                             f"{claimed_from(claimed) or 'another machine'} may be at work on it, whose claim a "
+                             "fleet_release here ends too")
                 raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as {since}; "
                                  f"take it again, or run fleet_release with issue {issue}.{left}") from None
             try:

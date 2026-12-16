@@ -628,6 +628,8 @@ class TakeTaskTest(FleetCase):
         text, failed = self.take(issue=7)
         self.assertTrue(failed)
         self.assertIn("renewed your claim on #7, then failed: origin has no branch feature/gone", text)
+        self.assertIn("with no record of it here a session on another machine may be at work on it, whose claim a "
+                      "fleet_release here ends too; take it again", text)
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
 
@@ -869,8 +871,8 @@ class TakeTaskTest(FleetCase):
         self.assertTrue(failed)
         self.assertEqual(text, "renewed your claim on #7, then failed: origin has no branch feature/gone, the issue's "
                                "base branch. The claim stays, as the broker answered HTTP 503 first and then had it as "
-                               "yours: the first attempt may have made it, or a session elsewhere holds it; take it "
-                               "again, or run fleet_release with issue 7.")
+                               "yours: the first attempt may have made it, or a session elsewhere holds it, whose "
+                               "claim a fleet_release here ends too; take it again, or run fleet_release with issue 7.")
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
 
@@ -1142,7 +1144,8 @@ class TakeTaskTest(FleetCase):
         text, failed = self.take(issue=7)
         self.assertTrue(failed)
         self.assertIn("The claim stays, as the broker answered HTTP 503 first and then had it as yours: the first "
-                      "attempt may have made it, or a session elsewhere holds it;", text)
+                      "attempt may have made it, or a session elsewhere holds it, whose claim a fleet_release here "
+                      "ends too;", text)
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
 
