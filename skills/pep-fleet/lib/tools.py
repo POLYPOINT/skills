@@ -1174,6 +1174,8 @@ class Fleet:
         exclude, _ = pepfleet.bundle_exclusions(ref, sha, pepfleet.github_heads(issue, repository, directory),
                                                 directory)
         bundle = pepfleet.make_bundle(ref, exclude, directory)
+        # The bundle holds the branch as git found it then, past the sha read above when a commit came in between.
+        sha = pepfleet.bundle_tip(bundle, ref) or sha
         try:
             record = pepfleet.request("POST", f"/v1/donor/claims/{issue}/preflight", {"base": base}, body=bundle,
                                       content_type="application/octet-stream", timeout=PREFLIGHT_START_SECONDS)

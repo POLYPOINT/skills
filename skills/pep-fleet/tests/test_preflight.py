@@ -96,6 +96,24 @@ class PreflightTest(FleetCase):
         self.assertEqual(self.broker.preflights[0]["heads"], [[second, self.ref]])
         self.assertEqual(self.broker.preflights[0]["prerequisites"], [first])
 
+    def test_a_commit_made_while_the_branch_is_bundled_is_the_one_sent_and_waited_for(self):
+        self.commit("first")
+        listed, later = pepfleet.github_heads, []
+
+        def heads(*args):
+            remote = listed(*args)
+            later.append(self.commit("second"))  # another session commits while ls-remote runs
+            return remote
+
+        with mock.patch.object(pepfleet, "github_heads", heads):
+            text, failed = self.preflight(timeout=30)
+        self.assertFalse(failed, text)
+        [second] = later
+        self.assertEqual(self.broker.preflights[0]["heads"], [[second, self.ref]])
+        self.assertEqual(text.splitlines()[:2], [
+            self.sent(second),
+            f"#7: the pre-flight of {second} on main passed at {self.broker.runs[second]['finished_at']}"])
+
     def test_a_run_that_fails_answers_the_last_lines_of_its_log_and_where_the_broker_keeps_it(self):
         sha = self.commit("first")
         self.broker.run_states = ["running", "failed"]

@@ -616,6 +616,15 @@ def make_bundle(ref: str, exclude: list, cwd: str | None = None) -> bytes:
         os.unlink(path)
 
 
+def bundle_tip(bundle: bytes, ref: str) -> str | None:
+    """The commit a bundle's header names for ref."""
+    for line in bundle.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()[1:]:
+        sha, _, name = line.partition(" ")
+        if name == ref and SHA.fullmatch(sha):
+            return sha
+    return None
+
+
 # --- the token socket's client ---------------------------------------------------------------------------------
 
 def _mtime(path: Path) -> float:
