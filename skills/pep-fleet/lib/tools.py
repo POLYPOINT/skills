@@ -115,9 +115,14 @@ TOOLS = [
     {"name": "fleet_release",
      "description": "Release a claim: the broker drops it and says who goes on with the issue, its SSH key pair "
                     "and local record go, and the Claude usage of the sessions that began in its worktree goes to the "
-                    "broker. The worktree stays.",
+                    "broker. The worktree stays unless remove_worktree is true and it is clean and pushed.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issue"], "properties": {
-         "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."}}}},
+         "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."},
+         "remove_worktree": {"type": "boolean",
+                             "description": "Also remove the claim's worktree with git worktree remove, and its "
+                                            "local branch, when git status lists nothing in it and every commit "
+                                            "of its HEAD is on a branch of origin; otherwise the answer says why "
+                                            "it stays."}}}},
 ]
 NAMES = {tool["name"] for tool in TOOLS}
 
@@ -129,6 +134,13 @@ def _number(arguments: dict, key: str, required: bool = False) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FleetError(f"{key} is an issue number")
     return value
+
+
+def _flag(arguments: dict, key: str) -> bool:
+    value = arguments.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise FleetError(f"{key} is true or false")
+    return bool(value)
 
 
 def slug(title: str) -> str:
@@ -203,6 +215,11 @@ def git_fatal(result) -> str | None:
     return next((line.strip() for line in result.stderr.splitlines() if line.startswith("fatal:")), None)
 
 
+def git_reason(result) -> str:
+    """Why a git command failed, in one line: its fatal line, else its last line."""
+    return git_fatal(result) or failure(result)
+
+
 def branch_of(directory: Path) -> str:
     """The branch checked out in directory, "" for a detached HEAD."""
     return git(directory, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
@@ -246,7 +263,8 @@ class Fleet:
             if name == "fleet_status":
                 return self.status()
             if name == "fleet_release":
-                return self.release(_number(arguments, "issue", required=True))
+                issue = _number(arguments, "issue", required=True)
+                return self.release(issue, _flag(arguments, "remove_worktree"))
         except FleetError as error:
             return str(error), True
         return f"unknown tool: {name}", True
@@ -898,7 +916,7 @@ class Fleet:
                 + (f" ({window['error']})" if window.get("error") else "") for window in due))
         return "\n".join(lines), False
 
-    def release(self, issue: int) -> tuple:
+    def release(self, issue: int, remove_worktree: bool = False) -> tuple:
         record = pepfleet.read_claim(issue) or {}
         answer = {}
         try:
@@ -929,7 +947,9 @@ class Fleet:
         else:
             lines.append("usage: not reported: the broker keeps no window for this claim, as for one taken before "
                          "it kept them, and would refuse a report")
-        if record.get("worktree"):
+        if remove_worktree:
+            lines.append(remove_worktree_of(record))
+        elif record.get("worktree"):
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
@@ -965,6 +985,54 @@ def mise_failure(result) -> str:
     if not errors:
         return failure(result)
     return f"mise {' '.join(str(part) for part in result.args[1:3])} exited {result.returncode}: {errors[0]}"
+
+
+def counted(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def remove_worktree_of(record: dict) -> str:
+    """fleet_release's line on the claim's worktree when asked to remove it. A clean worktree, where git status lists
+    nothing, untracked files counted and ignored ones not, whose HEAD is on origin after a fetch, goes with git
+    worktree remove and then its branch. Anything else keeps it, and the line says why."""
+    worktree = record.get("worktree")
+    if not isinstance(worktree, str) or not worktree:
+        return "no worktree removed: this machine has no record of the claim's worktree"
+    path = Path(worktree)
+    if not path.is_dir():
+        return f"no worktree removed: {worktree} is gone"
+    stays = f"the worktree {worktree} stays"
+    changed = git(path, "--no-optional-locks", "status", "--porcelain", check=False)
+    if changed.returncode:
+        return f"{stays}, as git status failed there: {git_reason(changed)}"
+    paths = len(changed.stdout.splitlines())
+    if paths:
+        return f"{stays}, as git status lists {counted(paths, 'changed or untracked path')} in it"
+    checkout = Path(record.get("checkout") or pepfleet.checkout_path())
+    # Fetched as fleet_take_task fetches, with the checkout's own credentials: a pushed branch, or one a merged pull
+    # request brought into the base branch, is then on origin.
+    fetched = git(checkout, "fetch", "--prune", "--quiet", "origin", check=False)
+    if fetched.returncode:
+        return f"{stays}, as without a fetch it is not known whether its commits are on origin: {git_reason(fetched)}"
+    ahead = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes=origin", check=False)
+    if ahead.returncode or not ahead.stdout.strip().isdigit():
+        return f"{stays}, as git rev-list failed there: {git_reason(ahead)}"
+    commits = int(ahead.stdout)
+    if commits:
+        return f"{stays}, as {counted(commits, 'commit')} of its HEAD {'is' if commits == 1 else 'are'} on no " \
+               "branch of origin"
+    branch = branch_of(path)
+    # Without --force, so git refuses a worktree that changed since the check.
+    removed = git(checkout, "worktree", "remove", worktree, check=False)
+    if removed.returncode:
+        return f"{stays}, as git worktree remove failed: {git_reason(removed)}"
+    if not branch:
+        return f"removed the worktree {worktree}, which had no branch checked out"
+    deleted = git(checkout, "branch", "-D", branch, check=False)
+    if deleted.returncode:
+        return f"removed the worktree {worktree}; its branch {branch} stays, as git branch -D failed: " \
+               f"{git_reason(deleted)}"
+    return f"removed the worktree {worktree} and its branch {branch}"
 
 
 def docker_answers(extra_path=()) -> bool:

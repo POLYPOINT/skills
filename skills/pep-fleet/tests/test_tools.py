@@ -1424,5 +1424,142 @@ class StatusReleaseTest(FleetCase):
         self.assertIsNotNone(pepfleet.read_claim(7))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class RemoveWorktreeTest(FleetCase):
+    """fleet_release with remove_worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.make_github()
+        self.box.clone()
+        self.box.fake("docker", "mise")
+        text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
+        self.assertFalse(failed, text)
+        self.record = pepfleet.read_claim(7)
+        self.worktree = Path(self.record["worktree"])
+        self.branch = self.record["branch"]
+
+    def release(self, **arguments):
+        return self.fleet.call("fleet_release", {"issue": 7, **arguments})
+
+    def has_branch(self):
+        return tools.git(self.box.checkout, "rev-parse", "--verify", "-q", f"refs/heads/{self.branch}",
+                         check=False).returncode == 0
+
+    def commit(self, name):
+        (self.worktree / name).write_text(f"{name}\n")
+        self.box.git("add", name, cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", name, cwd=self.worktree)
+        return self.box.git("rev-parse", "HEAD", cwd=self.worktree)
+
+    def to_github(self, ref):
+        """The worktree's branch on GitHub as ref, as a push would put it there."""
+        self.box.git("-C", str(self.box.github), "fetch", "-q", str(self.worktree), f"{self.branch}:{ref}")
+
+    def assert_released(self, text, failed):
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("DELETE", "/v1/donor/claims/7")), 1)
+        self.assertIsNone(pepfleet.read_claim(7))
+        self.assertFalse(pepfleet.key_file(7).exists())
+
+    def assert_removed(self, text, failed):
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"removed the worktree {self.worktree} and its branch {self.branch}")
+        self.assertFalse(self.worktree.exists())
+        self.assertFalse(self.has_branch())
+        self.assertNotIn(str(self.worktree), self.box.git("worktree", "list", "--porcelain", cwd=self.box.checkout))
+
+    def assert_stays(self, text, failed, why):
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays, as {why}")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_remove_worktree_false_keeps_the_worktree_with_the_line_of_before(self):
+        text, failed = self.release(remove_worktree=False)
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays: remove it with `git worktree "
+                                                "remove` once you no longer need it")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_clean_worktree_on_origins_commits_goes_with_its_branch(self):
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_an_ignored_node_modules_keeps_no_worktree(self):
+        (self.box.checkout / ".git" / "info" / "exclude").write_text("node_modules/\n")
+        (self.worktree / "webapps" / "node_modules" / "left-pad").mkdir(parents=True)
+        (self.worktree / "webapps" / "node_modules" / "left-pad" / "index.js").write_text("1\n")
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_a_worktree_with_a_changed_and_an_untracked_file_stays_and_says_how_many(self):
+        (self.worktree / "README.md").write_text("changed\n")
+        (self.worktree / "notes.txt").write_text("mine\n")
+        self.assert_stays(*self.release(remove_worktree=True), "git status lists 2 changed or untracked paths in it")
+        self.assertEqual((self.worktree / "notes.txt").read_text(), "mine\n")
+
+    def test_a_worktree_with_commits_on_no_branch_of_origin_stays_and_says_how_many(self):
+        self.commit("one.txt")
+        self.commit("two.txt")
+        self.assert_stays(*self.release(remove_worktree=True), "2 commits of its HEAD are on no branch of origin")
+
+    def test_a_branch_pushed_since_the_last_fetch_counts_as_pushed(self):
+        self.commit("one.txt")
+        self.to_github(f"refs/heads/{self.branch}")
+        self.assert_removed(*self.release(remove_worktree=True))
+
+    def test_a_branch_merged_into_the_base_and_deleted_on_origin_counts_as_pushed(self):
+        sha = self.commit("one.txt")
+        self.to_github(f"refs/heads/{self.branch}")
+        self.box.git("fetch", "-q", "origin", cwd=self.box.checkout)
+        self.box.git("-C", str(self.box.github), "update-ref", "refs/heads/main", sha)
+        self.box.git("-C", str(self.box.github), "update-ref", "-d", f"refs/heads/{self.branch}")
+        self.assert_removed(*self.release(remove_worktree=True))
+        self.assertEqual(tools.git(self.box.checkout, "rev-parse", "--verify", "-q",
+                                   f"refs/remotes/origin/{self.branch}", check=False).returncode, 1)
+
+    def test_a_removal_git_refuses_keeps_the_worktree_and_the_release(self):
+        self.box.git("worktree", "lock", "--reason", "in use", str(self.worktree), cwd=self.box.checkout)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"the worktree {self.worktree} stays, as git worktree remove failed: fatal: cannot remove a locked "
+            "working tree"), text)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_fetch_that_fails_keeps_the_worktree(self):
+        self.box.git("remote", "set-url", "origin", "file:///nonexistent/vinculum.git", cwd=self.box.checkout)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"the worktree {self.worktree} stays, as without a fetch it is not known whether its commits are on "
+            "origin: fatal: '/nonexistent/vinculum.git' does not appear to be a git repository"), text)
+        self.assertTrue(self.worktree.is_dir())
+
+    def test_a_worktree_that_is_gone_is_named(self):
+        shutil.rmtree(self.worktree)
+        text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertEqual(text.splitlines()[-1], f"no worktree removed: {self.worktree} is gone")
+
+    def test_a_claim_the_broker_no_longer_holds_still_has_its_worktree_removed(self):
+        self.broker.claims.discard(7)
+        text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertIn("the broker holds no claim of yours on #7", text)
+        self.assertEqual(text.splitlines()[-1], f"removed the worktree {self.worktree} and its branch {self.branch}")
+        self.assertFalse(self.worktree.exists())
+
+    def test_a_release_without_a_record_names_no_worktree_to_remove(self):
+        pepfleet.forget_claim(7)
+        text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines()[-1],
+                         "no worktree removed: this machine has no record of the claim's worktree")
+        self.assertTrue(self.worktree.is_dir())
+
+    def test_remove_worktree_is_true_or_false(self):
+        text, failed = self.release(remove_worktree="yes")
+        self.assertTrue(failed)
+        self.assertEqual(text, "remove_worktree is true or false")
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])

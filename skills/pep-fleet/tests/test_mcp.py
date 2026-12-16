@@ -43,6 +43,7 @@ class ServerTest(FleetCase):
             self.assertTrue(tool["description"])
         release = next(tool for tool in tools if tool["name"] == "fleet_release")
         self.assertEqual(release["inputSchema"]["required"], ["issue"])
+        self.assertEqual(release["inputSchema"]["properties"]["remove_worktree"]["type"], "boolean")
         setup = next(tool for tool in tools if tool["name"] == "fleet_setup")
         self.assertEqual(setup["inputSchema"]["properties"]["references"]["additionalProperties"], {"type": "string"})
         self.assertIn("references", setup["description"])
