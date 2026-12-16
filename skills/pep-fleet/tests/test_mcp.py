@@ -7,9 +7,8 @@ import stat
 import subprocess
 import sys
 import unittest
-from unittest import mock
 
-from tests.support import BIN, FleetCase, ServerProcess, pepfleet, server, tools
+from tests.support import BIN, FleetCase, ServerProcess, pepfleet, server
 
 VERSION = json.loads((pepfleet.PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
 
@@ -137,9 +136,6 @@ class WaitBesideOtherToolsTest(FleetCase):
                               "params": {"name": name, "arguments": arguments}})
 
     def test_a_status_call_is_answered_while_a_wait_runs(self):
-        patcher = mock.patch.object(tools, "WAIT_POLL", 0.02)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         pepfleet.write_claim({"issue": 7, "branch": "7-task", "worktree": str(self.box.root / "work-7-task")})
         self.server = server.Server(self.fleet)
         self.server.out = Answers()

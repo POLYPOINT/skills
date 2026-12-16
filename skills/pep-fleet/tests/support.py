@@ -671,7 +671,8 @@ class FleetCase(unittest.TestCase):
                         mock.patch.object(pepfleet, "_broker", None),
                         mock.patch.object(pepfleet, "RETRY_WAITS", (0, 0, 0)),
                         mock.patch.object(pepfleet, "TAILSCALE_APP_CLI", str(self.box.root / "no-app")),
-                        mock.patch.object(tools, "BREW_PATHS", (str(self.box.homebrew / "brew"),))):
+                        mock.patch.object(tools, "BREW_PATHS", (str(self.box.homebrew / "brew"),)),
+                        mock.patch.object(tools, "WAIT_POLL", 0.02)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.store = server.TokenStore()

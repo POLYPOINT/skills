@@ -1,4 +1,5 @@
-"""fleet_health, fleet_take_task, fleet_status and fleet_release against the fake broker and the fake GitHub."""
+"""fleet_health, fleet_take_task, fleet_status, fleet_wait and fleet_release against the fake broker and the
+fake GitHub."""
 
 import collections
 import fcntl
@@ -1632,7 +1633,7 @@ class RemoveWorktreeTest(FleetCase):
         self.assertTrue(self.worktree.is_dir())
         self.assertTrue(self.has_branch())
 
-    def test_remove_worktree_false_keeps_the_worktree_with_the_line_of_before(self):
+    def test_remove_worktree_false_keeps_the_worktree_and_says_how_to_remove_it(self):
         text, failed = self.release(remove_worktree=False)
         self.assert_released(text, failed)
         self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays: remove it with `git worktree "
@@ -1725,12 +1726,6 @@ class RemoveWorktreeTest(FleetCase):
 
 class WaitTest(FleetCase):
     """fleet_wait on the claim records of this machine."""
-
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch.object(tools, "WAIT_POLL", 0.02)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def hold(self, *issues, **fields):
         for issue in issues:
