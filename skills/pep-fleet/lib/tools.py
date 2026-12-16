@@ -314,6 +314,49 @@ def kept_worktree(record: dict | None) -> tuple | None:
     return (branch, Path(worktree)) if branch_of(Path(worktree)) == branch else None
 
 
+def same_window(record: dict | None, answer: dict) -> bool:
+    """Whether this machine's claim record is of the window a claim answer names: the same claimed_at, or any record
+    where the record or the answer has none. A record of a window that lapsed is not of the one another machine
+    opened next."""
+    if record is None:
+        return False
+    mine, answered = usage.started_at(record), usage.started_at(answer)
+    return mine is None or answered is None or mine == answered
+
+
+def claimed_from(answer: dict) -> str | None:
+    """The machine a claim answer says its window was opened from; None for a broker that names none."""
+    machine = answer.get("claimed_from")
+    return machine if isinstance(machine, str) and machine else None
+
+
+def claim_head(issue: int, answer: dict, renewed: bool) -> str:
+    """A take's first line, before the title. A renewed claim's says since when this login holds it and from which
+    machine."""
+    if not renewed:
+        return f"claimed #{issue}"
+    return (f"already claimed #{issue} by this login since {usage.started_at(answer) or 'a time not known'}, from "
+            f"{claimed_from(answer) or 'a machine not known'}")
+
+
+def renewal_line(issue: int, answer: dict, record: dict | None, first: int | None) -> str:
+    """The line on who took the claim a take renewed: a take on this machine, whose record of the window is record;
+    else, where the broker answered the first attempt with the status first, that attempt or a session on another
+    machine, which the take cannot tell apart; else a session on another machine."""
+    if record is not None:
+        taken = record.get("taken_at")
+        worktree = record.get("worktree")
+        return (f"claim: a session on this machine took #{issue} before" +
+                (f", at {taken}" if isinstance(taken, str) else "") +
+                (f", with the worktree {worktree}" if isinstance(worktree, str) else ""))
+    if first is not None:
+        return (f"claim: the broker answered HTTP {first} first and then had #{issue} as yours: the first attempt may "
+                "have made the claim, or a session on another machine holds it, and this take cannot tell which; a "
+                "fleet_release here ends such a session's claim too")
+    return (f"claim: this machine holds no record of it, so a session on {claimed_from(answer) or 'another machine'} "
+            f"may be at work on #{issue}; a fleet_release here ends that session's claim too")
+
+
 def tracked_changes(directory: Path):
     """git status of the tracked files, without taking the index lock."""
     return git(directory, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no", check=False)
@@ -786,7 +829,8 @@ class Fleet:
             issue, title, url = task.get("issue"), task.get("title"), task.get("url")
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
-        held = pepfleet.read_claim(issue) is not None  # taken on this machine before, maybe in a session at work
+        earlier = pepfleet.read_claim(issue)  # taken on this machine before, maybe in a session at work
+        held = earlier is not None
         asked = time.time()  # a release noted before it ended no window the broker's answer names
         statuses = []
         try:
@@ -804,15 +848,19 @@ class Fleet:
         # cannot tell which: it counts as renewed, as a release after a later failure would end that session's claim.
         retried = len(statuses) > 1
         renewed = claimed.get("result") == "renewed" or ("result" not in claimed and (held or retried))
+        here = same_window(earlier, claimed)
+        renewal = None
+        if renewed:
+            renewal = renewal_line(issue, claimed, earlier if here else None, statuses[0] if retried else None)
         made = {}
         try:
-            return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, made), False
+            return self._prepare(checkout, mise, issue, title, url, claimed, asked, renewed, renewal, made), False
         except Exception as error:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             if renewed:
                 since = "it was yours before"
-                if retried and not held:
+                if retried and not here:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
                              "attempt may have made it, or a session elsewhere holds it")
                 raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as {since}; "
@@ -831,7 +879,7 @@ class Fleet:
             raise FleetError(f"claimed #{issue}, then failed: {why}. {released}.{left}") from None
 
     def _prepare(self, checkout: Path, mise: str, issue: int, title, url, claimed: dict, asked: float,
-                 renewed: bool, made: dict) -> str:
+                 renewed: bool, renewal: str | None, made: dict) -> str:
         mine = file_at(pepfleet.key_file(issue))  # the key pair as the broker's answer found it
         session = claimed.get("session")
         if not is_uuid(session):
@@ -928,7 +976,8 @@ class Fleet:
                     pepfleet.delete_claim(issue)  # the renew time the lock made and the key pair, as fleet_release does
                 else:  # a take of a new claim made its key pair since, and writes its record once this lock is free
                     pepfleet.renew_file(issue).unlink(missing_ok=True)
-        head = [f"claimed #{issue}" + (f": {title}" if title else "") + (f" ({url})" if url else "")]
+        head = [claim_head(issue, claimed, renewed) + (f": {title}" if title else "") + (f" ({url})" if url else ""),
+                *([renewal] if renewal else [])]
         if untitled:
             named = ", so the branch is named after the issue number alone" if branch == f"{issue}-{slug('')}" else ""
             head.append(f"title: not read ({untitled}){named}")

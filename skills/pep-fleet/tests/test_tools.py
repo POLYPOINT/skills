@@ -467,6 +467,7 @@ class TakeTaskTest(FleetCase):
         self.box.clone()
         self.box.fake("docker", "mise")
         self.box.docker_up()
+        self.title = f"{self.broker.titles[7]} (https://example.com/issues/7)"  # as #7's first line names it
 
     def take(self, **arguments):
         return self.fleet.call("fleet_take_task", arguments)
@@ -986,7 +987,8 @@ class TakeTaskTest(FleetCase):
         sha = self.unpushed_work(worktree)
         text, failed = self.take(issue=7)
         self.assertFalse(failed, text)
-        self.assertTrue(text.startswith(f"claimed #7: {self.broker.titles[7]} (https://example.com/issues/7)\n"), text)
+        self.assertEqual(self.lines(text)[0], f"already claimed #7 by this login since {self.broker.windows[7][-1]}, "
+                                              f"from a machine not known: {self.title}")
         self.assert_kept(text, worktree, "7-task", sha)
 
     def test_a_renewal_whose_title_read_fails_keeps_the_worktree_the_title_named(self):
@@ -994,10 +996,14 @@ class TakeTaskTest(FleetCase):
         self.assertFalse(failed, text)
         worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
         sha = self.unpushed_work(worktree)
+        earlier = pepfleet.read_claim(7)
         self.broker.fail[("GET", "/repos/acme/vinculum/issues/7")] = [503, 503, 503, 503]
         text, failed = self.take(issue=7)
         self.assertFalse(failed, text)
-        self.assertEqual(self.lines(text)[:2], ["claimed #7", "title: not read (GitHub answered HTTP 503 for #7)"])
+        self.assertEqual(self.lines(text)[:3], [
+            f"already claimed #7 by this login since {earlier['claimed_at']}, from a machine not known",
+            f"claim: a session on this machine took #7 before, at {earlier['taken_at']}, with the worktree {worktree}",
+            "title: not read (GitHub answered HTTP 503 for #7)"])
         self.assert_kept(text, worktree, "7-pep-a-tidy-up-of-the-dienste-popup-which", sha)
 
     def test_a_renewal_whose_worktree_left_its_branch_plans_again_and_finds_it_in_the_way(self):
@@ -1026,6 +1032,119 @@ class TakeTaskTest(FleetCase):
         self.assertIn(f"worktree: {worktree} on 7-earlier-attempt, from origin/7-earlier-attempt", text)
         record = pepfleet.read_claim(7)
         self.assertEqual((record["branch"], record["worktree"]), ("7-earlier-attempt", str(worktree)))
+
+    def taken_elsewhere(self, machine) -> str:
+        """#7 as a take on another machine of this login leaves it: the broker's live claim in a window of its own,
+        which claim answers say machine opened, and no record on this machine. The window's claimed_at."""
+        claimed_at = stamp(time.time() - 600)
+        self.broker.claims.add(7)
+        self.broker.windows.setdefault(7, []).append(claimed_at)
+        self.broker.claimed_from = machine
+        return claimed_at
+
+    def elsewhere_line(self, machine: str) -> str:
+        return (f"claim: this machine holds no record of it, so a session on {machine} may be at work on #7; a "
+                "fleet_release here ends that session's claim too")
+
+    def test_a_new_claim_says_claimed_as_before_and_names_no_earlier_claim(self):
+        self.broker.claimed_from = "mac-one"
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(self.lines(text)[:2], [
+            f"claimed #7: {self.title}",
+            f"worktree: {worktree} on 7-pep-a-tidy-up-of-the-dienste-popup-which, from origin/main"])
+        self.assertNotIn("claim: ", text)
+
+    def test_a_renewal_of_another_machines_claim_names_since_when_and_the_machine_and_that_a_release_ends_it(self):
+        claimed_at = self.taken_elsewhere("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-two: {self.title}",
+            self.elsewhere_line("mac-two")])
+        self.assertEqual(self.broker.windows[7], [claimed_at])  # the broker renewed the claim
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {worktree} and say: Run task #7 with the "
+                                                f"`task` skill. Your claim session id is {session_of(7)}.")
+
+    def test_a_renewal_of_a_claim_taken_on_this_machine_names_the_earlier_take(self):
+        self.broker.claimed_from = "mac-one"
+        self.assertFalse(self.take(issue=7)[1])
+        earlier = {**pepfleet.read_claim(7), "taken_at": stamp(time.time() - 3600)}
+        pepfleet.write_claim(earlier)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {earlier['claimed_at']}, from mac-one: {self.title}",
+            f"claim: a session on this machine took #7 before, at {earlier['taken_at']}, with the worktree "
+            f"{earlier['worktree']}"])
+        self.assertTrue(text.splitlines()[-1].startswith(f"Start Claude Code in {earlier['worktree']} and say: "))
+
+    def assert_machine_not_known(self):
+        claimed_at = self.taken_elsewhere(None)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from a machine not known: {self.title}",
+            self.elsewhere_line("another machine")])
+
+    def test_a_renewal_whose_answer_names_the_machine_null_says_it_is_not_known(self):
+        self.assert_machine_not_known()
+
+    def test_a_renewal_whose_answer_lacks_claimed_from_says_the_machine_is_not_known(self):
+        self.broker.omit = {"claimed_from"}
+        self.assert_machine_not_known()
+
+    def test_a_retried_take_the_broker_renewed_says_it_cannot_tell_whose_claim_it_is(self):
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.claimed_from = "mac-one"
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {self.broker.windows[7][-1]}, from mac-one: {self.title}",
+            "claim: the broker answered HTTP 503 first and then had #7 as yours: the first attempt may have made the "
+            "claim, or a session on another machine holds it, and this take cannot tell which; a fleet_release here "
+            "ends such a session's claim too"])
+        self.assertIn("Start Claude Code", text)
+
+    def test_a_record_of_a_lapsed_claim_is_no_take_here_when_another_machine_opened_the_next(self):
+        self.broker.claimed_at = stamp(time.time() - 7200)
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.claims.discard(7)  # the lease lapsed
+        claimed_at = self.taken_elsewhere("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-two: {self.title}",
+            self.elsewhere_line("mac-two")])
+
+    def test_a_record_counts_as_a_take_here_when_the_broker_names_no_claimed_at(self):
+        self.broker.keeps_windows = False
+        self.assertFalse(self.take(issue=7)[1])
+        earlier = pepfleet.read_claim(7)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since a time not known, from a machine not known: {self.title}",
+            f"claim: a session on this machine took #7 before, at {earlier['taken_at']}, with the worktree "
+            f"{earlier['worktree']}"])
+
+    def test_a_failure_after_a_retried_take_renewed_a_claim_this_machine_has_an_older_record_of_cannot_tell(self):
+        self.broker.claimed_at = stamp(time.time() - 7200)
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.claims.discard(7)  # the lease lapsed
+        self.broker.claimed_at = None
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.bases[7] = "feature/gone"
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn("The claim stays, as the broker answered HTTP 503 first and then had it as yours: the first "
+                      "attempt may have made it, or a session elsewhere holds it;", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
 
     def test_an_issue_and_a_feature_together_are_refused(self):
         text, failed = self.take(issue=7, feature=900)
@@ -1109,8 +1228,13 @@ class ReleaseDuringTakeTest(FleetCase):
 
     def test_a_claim_py_release_after_the_takes_renewal_keeps_its_end_and_its_stopped_record(self):
         self.hold()
+        taken = pepfleet.read_claim(7)["taken_at"]
         text, failed = self.take_racing(self.claim_py_release)
         self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [  # the head of a take that goes on
+            f"already claimed #7 by this login since {self.claimed_at}, from a machine not known: "
+            f"{self.broker.titles[7]} (https://example.com/issues/7)",
+            f"claim: a session on this machine took #7 before, at {taken}, with the worktree {self.worktree}"])
         self.assertEqual(self.broker.windows[7], [self.claimed_at])  # the broker renewed the claim for the take
         self.assertEqual(self.window()["until"], self.ended)
         self.assertEqual(pepfleet.read_claim(7).get("stopped"), f"claim.py release released it at {self.ended}")

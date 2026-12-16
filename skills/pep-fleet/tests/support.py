@@ -382,6 +382,9 @@ class FakeBroker:
         self.windows = {}
         self.claimed_at = None
         self.keeps_windows = True
+        # The machine a claim answer says the live window was opened from: null as for a window opened before the
+        # broker kept it; omit "claimed_from" for a broker without the field.
+        self.claimed_from = None
         self.lease = None  # the lease's end claim.py's line names; four hours from now when None
         self.no_ref = set()  # issues whose claim ref a release deleted: claim.py finds nothing to release again
         self.reports = []  # (issue, body) of each usage report taken
@@ -509,7 +512,7 @@ class FakeBroker:
                     self.windows.setdefault(n, []).append(self.claimed_at or stamp(time.time()))
                 self.claims.add(n)
                 answer = {**self.claim_answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}"), **fields,
-                          "result": result}
+                          "result": result, "claimed_from": self.claimed_from}
                 return 201, {key: value for key, value in answer.items() if key not in self.omit}
             if method == "DELETE" and n in self.no_ref:
                 # The broker ends no window a release ended before, and names none.
