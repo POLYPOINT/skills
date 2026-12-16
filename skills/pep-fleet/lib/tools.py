@@ -1,4 +1,5 @@
-"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait and fleet_release.
+"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait, fleet_preflight and
+fleet_release.
 
 Each tool returns its text and whether it failed. The rules with substance (who may take which task, how a task
 runs) live in the broker and in the checkout's own skills; these tools only set the machine up and hand over.
@@ -84,6 +85,16 @@ MACOS_CP = "/bin/cp"
 WAIT_SECONDS = 300
 WAIT_CAP = 600
 WAIT_POLL = 2
+# fleet_preflight waits as fleet_wait does, as a run may take 90 minutes. The broker's start reads GitHub and picks
+# the machine before it answers; the run is read again every PREFLIGHT_POLL s.
+PREFLIGHT_START_SECONDS = 300
+PREFLIGHT_READ_SECONDS = 30
+PREFLIGHT_POLL = 25
+# The lines of a failed run's log the answer shows. The broker keeps 200 of up to 1000 bytes, which can pass the 25,000
+# tokens Claude Code takes of a tool's answer by default (MAX_MCP_OUTPUT_TOKENS).
+PREFLIGHT_TAIL = 50
+# A commit id in a refusal's text, which names the claim's run that goes on.
+COMMIT_IN_TEXT = re.compile(r"\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b")
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -132,6 +143,20 @@ TOOLS = [
                     "description": "The claimed issues to wait on, as [7, 9]."},
          "timeout": {"type": "integer", "minimum": 1,
                      "description": f"Seconds to wait at most: {WAIT_SECONDS} by default, {WAIT_CAP} at most."}}}},
+    {"name": "fleet_preflight",
+     "description": "In a session started in a claim's worktree, with HEAD on the claim's branch: send the branch to "
+                    "the broker, which runs the checkout's pre-flight of its tip on the claim's base branch on a "
+                    "machine of its own, and wait for the run's end; with sha, read the run of that commit again "
+                    "instead. Answers the commit and the base, and passed with the pass record's line, failed or "
+                    "error with the last lines of the run's log, or still running with how to read it again. The "
+                    "run checks the commit, not the working tree.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "sha": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                 "description": "The full id of a commit whose run to read again instead of starting one, as the "
+                                "answer names it."},
+         "timeout": {"type": "integer", "minimum": 1,
+                     "description": f"Seconds to wait for the run's end at most: {WAIT_SECONDS} by default, "
+                                    f"{WAIT_CAP} at most. A run may take 90 minutes."}}}},
     {"name": "fleet_release",
      "description": "Release a claim: the broker drops it and says who goes on with the issue, its SSH key pair "
                     "and local record go, and the Claude usage of the sessions that began in its worktree goes to the "
@@ -172,6 +197,24 @@ def _seconds(arguments: dict, key: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FleetError(f"{key} is a whole number of seconds, 1 or more")
     return value
+
+
+def _commit(arguments: dict, key: str) -> str | None:
+    value = arguments.get(key)
+    if value is not None and not (isinstance(value, str) and pepfleet.SHA.fullmatch(value)):
+        raise FleetError(f"{key} is a full commit id, 40 or 64 lower-case hex digits, as fleet_preflight's answer "
+                         "names it")
+    return value
+
+
+def _bounded(timeout: int | None) -> tuple:
+    """(seconds, lines) of a wait asked for timeout seconds: the default without one, at most the cap, and the line
+    that says so when the cap cuts it."""
+    asked = WAIT_SECONDS if timeout is None else timeout
+    seconds = min(asked, WAIT_CAP)
+    lines = [f"timeout: {asked} s is above the cap of {WAIT_CAP} s, so the wait lasted {WAIT_CAP} s at most"] \
+        if asked > WAIT_CAP else []
+    return seconds, lines
 
 
 def _flag(arguments: dict, key: str) -> bool:
@@ -302,6 +345,8 @@ class Fleet:
                 return self.status()
             if name == "fleet_wait":
                 return self.wait(_issues(arguments), _seconds(arguments, "timeout"))
+            if name == "fleet_preflight":
+                return self.preflight(_commit(arguments, "sha"), _seconds(arguments, "timeout"))
             if name == "fleet_release":
                 return self.release(_number(arguments, "issue", required=True), _flag(arguments, "remove_worktree"))
         except FleetError as error:
@@ -1012,10 +1057,7 @@ class Fleet:
         claim.py release or a refused renewal, or the record goes, as fleet_release deletes it. An issue without a
         record, or with a stopped one, when the call starts ends the wait at once. Reads the records only, so the
         server runs it beside the other tools."""
-        asked = WAIT_SECONDS if timeout is None else timeout
-        seconds = min(asked, WAIT_CAP)
-        lines = [f"timeout: {asked} s is above the cap of {WAIT_CAP} s, so the wait lasted {WAIT_CAP} s at most"] \
-            if asked > WAIT_CAP else []
+        seconds, lines = _bounded(timeout)
         deadline = time.monotonic() + seconds
         first = True
         while True:
@@ -1080,6 +1122,70 @@ class Fleet:
             lines.append(f"the worktree {record['worktree']} stays: remove it with `git worktree remove` once you "
                          "no longer need it")
         return "\n".join(lines), False
+
+    # --- fleet_preflight ---------------------------------------------------------------------------------------
+
+    def preflight(self, sha: str | None, timeout: int | None) -> tuple:
+        """In a claim's worktree with HEAD on the claim's branch: without sha, send a bundle of the branch, as
+        git-remote-pepfleet sends a push's, which starts the broker's run of its tip on the claim's base branch or
+        gets the run the broker holds of that commit; with sha, read the broker's run of that commit. Then read the
+        run again until it ends or the timeout passes. The worktree is the MCP server's directory, the one Claude
+        Code started in. Runs beside the other tools, as fleet_wait does."""
+        seconds, lines = _bounded(timeout)
+        deadline = time.monotonic() + seconds
+        try:
+            directory = os.getcwd()
+        except OSError as error:  # the directory Claude Code started in is gone
+            raise FleetError(f"no working directory: {error}") from None
+        issue, branch, base = claim_branch(directory)
+        if sha is None:
+            sha, record = self._start_preflight(directory, issue, branch, base)
+            lines.append(f"sent {branch} at {sha}: the run checks that commit, not the working tree")
+        else:
+            try:
+                record = read_preflight(issue, sha)
+            except BrokerError as error:
+                if error.status == 404:
+                    raise FleetError(f"the broker holds no pre-flight of {sha} for #{issue}: start one with "
+                                     "fleet_preflight without sha, with HEAD at that commit") from None
+                raise FleetError(f"the broker shows no pre-flight of {sha} for #{issue}: {error}") from None
+        # The broker keeps one record per commit, so a start on another base replaces the run asked for.
+        base = base or record.get("base")
+        unread = None
+        while record.get("state") == "running" and record.get("base") == base:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(PREFLIGHT_POLL, left))
+            try:
+                record, unread = read_preflight(issue, sha), None
+            except FleetError as error:  # a broker that does not answer, or answers 502 to 504, is read again
+                if isinstance(error, BrokerError) and error.status not in pepfleet.RETRY_STATUSES:
+                    raise FleetError(f"the broker shows no pre-flight of {sha} for #{issue}: {error}") from None
+                unread = str(error)
+        text, failed = preflight_answer(issue, sha, base, record, seconds, unread)
+        return "\n".join([*lines, *text]), failed
+
+    def _start_preflight(self, directory: str, issue: int, branch: str, base: str | None) -> tuple:
+        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts."""
+        ref = f"refs/heads/{branch}"
+        sha = pepfleet.git_at(directory, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+        repository = self.store.get("github").get("repository")
+        if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
+            raise FleetError(f"the broker's token names no repository: {repository!r}")
+        exclude, _ = pepfleet.bundle_exclusions(ref, sha, pepfleet.github_heads(issue, repository, directory),
+                                                directory)
+        bundle = pepfleet.make_bundle(ref, exclude, directory)
+        try:
+            record = pepfleet.request("POST", f"/v1/donor/claims/{issue}/preflight", {"base": base}, body=bundle,
+                                      content_type="application/octet-stream", timeout=PREFLIGHT_START_SECONDS)
+        except BrokerError as error:
+            running = COMMIT_IN_TEXT.search(error.message) if error.status == 409 else None
+            read = f". fleet_preflight with sha {running[0]} reads the run that goes on" if running else ""
+            raise FleetError(f"the broker started no pre-flight of {sha}: {error}{read}") from None
+        if record.get("sha") != sha:
+            raise FleetError(f"the broker answered a run of {record.get('sha')}, not of {sha}")
+        return sha, record
 
 
 def mise_cli() -> str | None:
@@ -1169,6 +1275,59 @@ def remove_worktree_of(record: dict) -> str:
         return f"removed the worktree {worktree}; its branch {branch} stays, as git update-ref -d failed: " \
                f"{git_reason(deleted)}"
     return f"removed the worktree {worktree} and its branch {branch}"
+
+
+def claim_branch(directory: str) -> tuple:
+    """(issue, branch, base branch or None) of the claim whose worktree holds the directory, while HEAD there is on
+    the claim's branch. FleetError anywhere else."""
+    try:
+        issue = pepfleet.claim_at(directory)
+    except OSError as error:
+        raise FleetError(f"{directory} is in no claim's worktree that git can read: {error}") from None
+    record = pepfleet.read_claim(issue) if issue is not None else None
+    if record is None:
+        raise FleetError(f"{directory} is in no worktree of a claim this machine holds: run fleet_preflight in a "
+                         "Claude Code session started in the claim's worktree")
+    branch, current = record.get("branch"), branch_of(Path(directory))
+    if not isinstance(branch, str) or not branch or current != branch:
+        on = f"on {current}" if current else "on a detached HEAD"
+        raise FleetError(f"{directory} is {on}, not on {branch}, the branch of the claim on #{issue}: the broker "
+                         "runs the pre-flight of the claim's branch only")
+    base = record.get("base_branch")
+    return issue, branch, base if isinstance(base, str) and base else None
+
+
+def read_preflight(issue: int, sha: str) -> dict:
+    """The broker's record of the claim's run of the commit."""
+    return pepfleet.request("GET", f"/v1/donor/claims/{issue}/preflight/{sha}", timeout=PREFLIGHT_READ_SECONDS)
+
+
+def preflight_answer(issue: int, sha: str, base: str | None, record: dict, seconds: int, unread: str | None) -> tuple:
+    """(lines, failed) of fleet_preflight's answer on the broker's record of a run. The record's cube, the machine the
+    run ran on, stays out."""
+    state, on, again = record.get("state"), record.get("base"), f"fleet_preflight with sha {sha}"
+    head = f"#{issue}: the pre-flight of {sha} on {on}"
+    finished = f" at {record['finished_at']}" if isinstance(record.get("finished_at"), str) else ""
+    if on != base:
+        return [f"#{issue}: the broker's record of {sha} is a run on {on}, not on {base}, the claim's base: a start on "
+                f"{on} replaced the run on {base}. Start it again with fleet_preflight"], True
+    if state == "passed":
+        return [f"{head} passed{finished}", f"pass record: {record.get('line')}"], False
+    if state == "running":
+        lines = [f"{head} still runs after a wait of {seconds} s; it started at {record.get('started_at')}. {again} "
+                 "reads it again and waits up to its timeout; a run may take 90 minutes"]
+        return lines + ([f"the last read got no answer: {unread}"] if unread else []), False
+    if state not in ("failed", "error"):
+        raise FleetError(f"the broker's record of {sha} has no state fleet_preflight knows: {state!r}")
+    tail = record.get("tail")
+    tail = tail.splitlines() if isinstance(tail, str) else []
+    shown = tail[-PREFLIGHT_TAIL:]
+    lines = [f"{head} {state}{finished}"]
+    if not shown:
+        return lines + [f"log: the broker's record of the run holds no log lines; {again} reads it again"], True
+    kept = f"the last {counted(len(shown), 'line')}" + (f" of the {len(tail)}" if len(shown) < len(tail) else "")
+    lines.append(f"log: {kept} the broker keeps with the run's record, which {again} reads again:")
+    return lines + [f"  {line}" for line in shown], True
 
 
 def same_files(left: Path, right: Path, names: tuple) -> bool:

@@ -53,6 +53,8 @@ PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "
 RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
 # The task skill's `claim.py release` of claim 7, as a session runs it.
 RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+# The machine the fake broker names as a pre-flight run's cube, which fleet_preflight's answer leaves out.
+CUBE = "runner-a"
 # The checkout's note whose "Clone URLs" table names the reference repos' URLs.
 REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
 
@@ -355,7 +357,9 @@ class FakeBroker:
     donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
     before it answers as itself again; with land, each of those requests acts before its failure answer. A kind=ado
     token comes for a live claim's issue, as from lend-broker; with ado False, as from a broker without Azure DevOps
-    tokens, only kind=github does."""
+    tokens, only kind=github does. A pre-flight's start takes a bundle of the claim's branch, and each read of its run
+    moves the run on to the next of run_states, the last one held; a failed run's or an error's record holds
+    run_tail."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -390,6 +394,10 @@ class FakeBroker:
         self.drop_push = False
         self.minted = 0
         self.ado = True
+        self.runs = {}  # sha -> the record of the claim's pre-flight run of the commit, with the states still to come
+        self.run_states = ["passed"]
+        self.run_tail = "preflight: frontend-tests FAILED in 31 s\npreflight: red: frontend-tests, in 412 s"
+        self.preflights = []  # each start's issue, base, and the heads and prerequisites of its bundle
         self.lock = threading.Lock()
         broker = self
 
@@ -515,6 +523,9 @@ class FakeBroker:
             return 200, {**self.claim_answer(n, f"#{n}: renewed, lease until {lease}"), **fields}
         if method == "POST" and parts[:3] == ["v1", "donor", "claims"] and parts[4:] == ["usage"]:
             return self.usage(int(parts[3]), body)
+        if parts[:3] == ["v1", "donor", "claims"] and parts[4:5] == ["preflight"] and \
+                (method, len(parts)) in (("POST", 5), ("GET", 6)):
+            return self.preflight(int(parts[3]), parts[5] if method == "GET" else None, query, body)
         if method == "POST" and path == "/v1/donor/token":
             kind, issue = query.get("kind"), query.get("issue")
             if kind == "ado" and self.ado and issue is not None:
@@ -584,9 +595,7 @@ class FakeBroker:
                 lfs[oid] = content
         elif content_type != "application/octet-stream":
             return 415, {"error": f"no body of {content_type}"}
-        header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
-        prerequisites = [line[1:41] for line in header if line.startswith("-")]
-        heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
+        heads, prerequisites = bundle_header(body)
         record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites,
                   "content_type": content_type.split(";")[0], "lfs": lfs}
         self.pushes.append(record)
@@ -613,6 +622,77 @@ class FakeBroker:
             os.unlink(stream.name)
         answer = {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
         return 200, answer if lfs is None else {**answer, "lfs": len(lfs)}
+
+    def preflight(self, n: int, sha: str | None, query: dict, body: bytes):
+        """A start of the pre-flight of the claim's branch, sha None, or a read of the run of sha."""
+        if n not in self.claims:
+            return 403, {"error": f"#{n} is not your claim: the broker runs pre-flights only for a live claim"}
+        if sha is not None:
+            record = self.runs.get(sha)
+            if record is None or record["issue"] != n:
+                return 404, {"error": f"the broker holds no pre-flight of {sha} for #{n}"}
+            if record["state"] == "running" and record["states"]:
+                self.end(record, record["states"].pop(0) if len(record["states"]) > 1 else record["states"][0])
+            return 200, self.shown(record)
+        base = query.get("base") or self.bases.get(n, "main")
+        heads, prerequisites = bundle_header(body)
+        self.preflights.append({"issue": n, "base": query.get("base"), "heads": heads, "prerequisites": prerequisites})
+        if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{n}-"):
+            return 422, {"error": "the bundle holds one ref, the claim's branch"}
+        with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as stream:
+            stream.write(body)
+        try:
+            verified = subprocess.run(["git", "-C", str(self.box.github), "bundle", "verify", stream.name],
+                                      env=self.box.env, capture_output=True, text=True)
+        finally:
+            os.unlink(stream.name)
+        if verified.returncode:
+            return 422, {"error": "the bundle needs commits that neither main nor the branch on GitHub has"}
+        sha = heads[0][0]
+        going = next((record for record in self.runs.values()
+                      if record["issue"] == n and record["state"] == "running"), None)
+        if going and (going["sha"], going["base"]) == (sha, base):
+            return 202, self.shown(going)
+        held = self.runs.get(sha)
+        if held and (held["state"], held["base"]) == ("passed", base):
+            return 200, self.shown(held)
+        if going:
+            return 409, {"error": f"#{n}'s claim runs one pre-flight at a time, and the one of {going['sha']} on "
+                                  f"{going['base']} runs on {going['cube']}: wait for its end, which GET "
+                                  f"/v1/donor/claims/{n}/preflight/{going['sha']} answers, and start this one again"}
+        self.runs[sha] = {"issue": n, "sha": sha, "base": base, "state": "running", "line": "", "cube": CUBE,
+                          "started_at": stamp(time.time()), "finished_at": None, "tail": "",
+                          "states": list(self.run_states)}
+        return 202, self.shown(self.runs[sha])
+
+    def end(self, record: dict, state: str) -> None:
+        """The run moves on to state."""
+        if state == "running":
+            return
+        record.update(state=state, finished_at=stamp(time.time()))
+        if state == "passed":
+            record["line"] = pass_line(record["sha"], record["base"])
+        else:
+            record["tail"] = self.run_tail
+
+    @staticmethod
+    def shown(record: dict) -> dict:
+        """The record as the broker answers it."""
+        return {key: value for key, value in record.items() if key != "states"}
+
+
+def bundle_header(body: bytes) -> tuple:
+    """(heads, prerequisites) a git bundle's header names: [sha, ref] of each ref, and each prerequisite's sha."""
+    header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
+    prerequisites = [line[1:41] for line in header if line.startswith("-")]
+    heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
+    return heads, prerequisites
+
+
+def pass_line(sha: str, base: str) -> str:
+    """A pass record's line, as the checkout's pre-flight writes it."""
+    return (f"{sha} passed 2026-12-16T10:41:07+0100 on origin/{base} {'b' * 40}: docs 14 s, frontend-checks 298 s; "
+            f"outside _docs/: {'c' * 40} {'d' * 40}")
 
 
 def multipart_parts(content_type: str, body: bytes) -> list:
