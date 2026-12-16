@@ -1721,3 +1721,109 @@ class RemoveWorktreeTest(FleetCase):
         self.assertTrue(failed)
         self.assertEqual(text, "remove_worktree is true or false")
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+
+
+class WaitTest(FleetCase):
+    """fleet_wait on the claim records of this machine."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(tools, "WAIT_POLL", 0.02)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def hold(self, *issues, **fields):
+        for issue in issues:
+            pepfleet.write_claim({"issue": issue, "branch": f"{issue}-task",
+                                  "worktree": str(self.box.root / f"work-{issue}-task"), **fields})
+
+    def later(self, action, seconds=0.3):
+        timer = threading.Timer(seconds, action)
+        timer.start()
+        self.addCleanup(timer.join)
+
+    def wait(self, **arguments):
+        started = time.monotonic()
+        text, failed = self.fleet.call("fleet_wait", arguments)
+        self.assertFalse(failed, text)
+        return text.splitlines(), time.monotonic() - started
+
+    def test_a_claim_py_release_the_hook_notes_ends_the_wait_with_its_stopped_text(self):
+        self.hold(7)
+        at = stamp(time.time() - 60)
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(self.box.root),
+                 "tool_input": {"command": RELEASE},
+                 "tool_response": {"stdout": f"#7: the lend broker released the claim at {at}\n"
+                                             f"{FakeBroker.RELEASED.format(n=7)}\n"}}
+        self.later(lambda: run_hook(event))
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, [f"#7 stopped: claim.py release released it at {at}"])
+        self.assertLess(took, 20)
+
+    def test_a_deleted_record_ends_the_wait(self):
+        self.hold(7)
+        self.later(lambda: pepfleet.forget_claim(7))
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, ["#7 stopped: its record is gone"])
+        self.assertLess(took, 20)
+
+    def test_one_of_several_claims_stopping_ends_the_wait_and_names_the_ones_still_held(self):
+        self.hold(7, 9, 11)
+        self.later(lambda: pepfleet.write_claim({**pepfleet.read_claim(9), "stopped": "#9 is not your claim"}))
+        lines, _ = self.wait(issues=[7, 9, 11], timeout=30)
+        self.assertEqual(lines, ["#9 stopped: #9 is not your claim", "still held: #7, #11"])
+
+    def test_the_wait_ends_at_its_timeout_when_no_claim_stops(self):
+        self.hold(7, 9)
+        lines, took = self.wait(issues=[7, 9, 7], timeout=1)
+        self.assertEqual(lines, ["none of #7, #9 stopped within 1 s"])
+        self.assertGreaterEqual(took, 1)
+        self.assertLess(took, 5)
+        lines, _ = self.wait(issues=[9], timeout=1)
+        self.assertEqual(lines, ["#9 did not stop within 1 s"])
+
+    def test_without_a_timeout_the_wait_lasts_the_default(self):
+        self.hold(7)
+        with mock.patch.object(tools, "WAIT_SECONDS", 1):
+            lines, took = self.wait(issues=[7])
+        self.assertEqual(lines, ["#7 did not stop within 1 s"])
+        self.assertLess(took, 5)
+
+    def test_a_timeout_above_the_cap_is_cut_to_the_cap_and_the_answer_says_so(self):
+        self.hold(7)
+        with mock.patch.object(tools, "WAIT_CAP", 1):
+            lines, took = self.wait(issues=[7], timeout=5)
+        self.assertEqual(lines, ["timeout: 5 s is above the cap of 1 s, so the wait lasted 1 s at most",
+                                 "#7 did not stop within 1 s"])
+        self.assertLess(took, 4)
+
+    def test_the_default_wait_is_300_s_and_its_cap_600_s(self):
+        self.assertEqual((tools.WAIT_SECONDS, tools.WAIT_CAP), (300, 600))
+        [schema] = [tool["inputSchema"] for tool in tools.TOOLS if tool["name"] == "fleet_wait"]
+        self.assertIn("300 by default, 600 at most", schema["properties"]["timeout"]["description"])
+
+    def test_a_claim_stopped_before_the_call_answers_at_once(self):
+        self.hold(7, stopped="released at 2026-12-16T09:00:00Z")
+        lines, took = self.wait(issues=[7], timeout=30)
+        self.assertEqual(lines, ["#7 stopped: released at 2026-12-16T09:00:00Z"])
+        self.assertLess(took, 5)
+
+    def test_an_issue_this_machine_holds_no_claim_on_answers_at_once(self):
+        self.hold(7)
+        lines, took = self.wait(issues=[7, 8], timeout=30)
+        self.assertEqual(lines, ["#8: this machine holds no claim on it", "still held: #7"])
+        self.assertLess(took, 5)
+
+    def test_the_arguments_are_checked(self):
+        issues = "issues is a list of issue numbers, as [7, 9]"
+        timeout = "timeout is a whole number of seconds, 1 or more"
+        for arguments, error in (({}, issues), ({"issues": []}, issues), ({"issues": 7}, issues),
+                                 ({"issues": ["7"]}, issues), ({"issues": [True]}, issues), ({"issues": [0]}, issues),
+                                 ({"issues": [7], "timeout": 0}, timeout), ({"issues": [7], "timeout": "5"}, timeout),
+                                 ({"issues": [7], "timeout": True}, timeout),
+                                 ({"issues": [7], "timeout": 1.5}, timeout)):
+            self.assertEqual(self.fleet.call("fleet_wait", arguments), (error, True), arguments)
+
+
+if __name__ == "__main__":
+    unittest.main()

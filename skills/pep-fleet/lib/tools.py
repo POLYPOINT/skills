@@ -1,4 +1,4 @@
-"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status and fleet_release.
+"""The MCP tools: fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait and fleet_release.
 
 Each tool returns its text and whether it failed. The rules with substance (who may take which task, how a task
 runs) live in the broker and in the checkout's own skills; these tools only set the machine up and hand over.
@@ -79,6 +79,11 @@ WEBAPPS = "webapps"
 NODE_MODULES_SECONDS = 900
 # macOS's own cp, for its -c (clonefile): a GNU cp ahead on PATH reads -c as --preserve=context.
 MACOS_CP = "/bin/cp"
+# fleet_wait's wait when the call names none, the longest it waits, and how often it reads the claim records. Calls
+# of this order are known to last: fleet_release holds one for pepfleet.RELEASE_SECONDS.
+WAIT_SECONDS = 300
+WAIT_CAP = 600
+WAIT_POLL = 2
 
 _NONE = {"type": "object", "properties": {}, "additionalProperties": False}
 TOOLS = [
@@ -117,6 +122,16 @@ TOOLS = [
      "description": "Who the broker sees, where it is, the claims this machine holds with their worktree and SSH "
                     "key, and the usage reports still to send.",
      "inputSchema": _NONE},
+    {"name": "fleet_wait",
+     "description": "Wait until one of the named claims this machine holds stops: its record gains stopped, as "
+                    "after the task skill's claim.py release or a renewal the broker refused, or its record goes, as "
+                    "after fleet_release. Answers which claims stopped and why, or that none did within the timeout. "
+                    "A named issue this machine holds no claim on answers at once.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["issues"], "properties": {
+         "issues": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1},
+                    "description": "The claimed issues to wait on, as [7, 9]."},
+         "timeout": {"type": "integer", "minimum": 1,
+                     "description": f"Seconds to wait at most: {WAIT_SECONDS} by default, {WAIT_CAP} at most."}}}},
     {"name": "fleet_release",
      "description": "Release a claim: the broker drops it and says who goes on with the issue, its SSH key pair "
                     "and local record go, and the Claude usage of the sessions that began in its worktree goes to the "
@@ -138,6 +153,24 @@ def _number(arguments: dict, key: str, required: bool = False) -> int | None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise FleetError(f"{key} is an issue number")
+    return value
+
+
+def _issues(arguments: dict) -> list:
+    """The issue numbers of fleet_wait's issues, each once, in their order."""
+    value = arguments.get("issues")
+    if not isinstance(value, list) or not value or \
+            any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in value):
+        raise FleetError("issues is a list of issue numbers, as [7, 9]")
+    return list(dict.fromkeys(value))
+
+
+def _seconds(arguments: dict, key: str) -> int | None:
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise FleetError(f"{key} is a whole number of seconds, 1 or more")
     return value
 
 
@@ -267,6 +300,8 @@ class Fleet:
                 return self.take_task(_number(arguments, "issue"), _number(arguments, "feature"))
             if name == "fleet_status":
                 return self.status()
+            if name == "fleet_wait":
+                return self.wait(_issues(arguments), _seconds(arguments, "timeout"))
             if name == "fleet_release":
                 issue = _number(arguments, "issue", required=True)
                 return self.release(issue, _flag(arguments, "remove_worktree"))
@@ -940,7 +975,7 @@ class Fleet:
         if branch_of(checkout) == "main" and dirty.returncode == 0 and not dirty.stdout.strip():
             git(checkout, "merge", "--ff-only", "--quiet", "origin/main", check=False)
 
-    # --- fleet_status and fleet_release ------------------------------------------------------------------------
+    # --- fleet_status, fleet_wait and fleet_release -------------------------------------------------------------
 
     def status(self) -> tuple:
         lines = []
@@ -966,6 +1001,45 @@ class Fleet:
             lines.append("usage reports to send at the next start of a pep-fleet MCP server: " + "; ".join(
                 f"#{window['issue']} from {window['claimed_at']}"
                 + (f" ({window['error']})" if window.get("error") else "") for window in due))
+        return "\n".join(lines), False
+
+    @staticmethod
+    def wait(issues: list, timeout: int | None) -> tuple:
+        """Wait until one of the issues' claims stops: its record gains stopped, which the renew hook writes after a
+        claim.py release or a refused renewal, or the record goes, as fleet_release deletes it. An issue without a
+        record, or with a stopped one, when the call starts ends the wait at once. Reads the records only, so the
+        server runs it beside the other tools."""
+        asked = WAIT_SECONDS if timeout is None else timeout
+        seconds = min(asked, WAIT_CAP)
+        lines = [f"timeout: {asked} s is above the cap of {WAIT_CAP} s, so the wait lasted {WAIT_CAP} s at most"] \
+            if asked > WAIT_CAP else []
+
+        def ended(issue: int, first: bool) -> str | None:
+            record = pepfleet.read_claim(issue)
+            if record is None and first:
+                return f"#{issue}: this machine holds no claim on it"
+            if record is None:
+                return f"#{issue} stopped: its record is gone"
+            return f"#{issue} stopped: {record['stopped']}" if record.get("stopped") else None
+
+        deadline = time.monotonic() + seconds
+        first = True
+        while True:
+            stopped = {issue: why for issue in issues for why in [ended(issue, first)] if why}
+            left = deadline - time.monotonic()
+            if stopped or left <= 0:
+                break
+            first = False
+            time.sleep(min(WAIT_POLL, left))
+        if not stopped:
+            names = ", ".join(f"#{issue}" for issue in issues)
+            lines.append(f"none of {names} stopped within {seconds} s" if len(issues) > 1
+                         else f"{names} did not stop within {seconds} s")
+            return "\n".join(lines), False
+        lines.extend(stopped.values())
+        held = [f"#{issue}" for issue in issues if issue not in stopped]
+        if held:
+            lines.append("still held: " + ", ".join(held))
         return "\n".join(lines), False
 
     def release(self, issue: int, remove_worktree: bool = False) -> tuple:
