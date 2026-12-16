@@ -1574,6 +1574,50 @@ class NodeModulesTest(FleetCase):
         self.assertTrue(self.node_line(text).startswith(
             "node_modules: not prepared: bun install --frozen-lockfile exited 127: bun is not installed. "), text)
 
+    def test_a_clone_that_finds_node_modules_made_meanwhile_leaves_them(self):
+        real = tools.run
+
+        def run(argv, *args, **kwargs):  # a bun install of the developer's finishes while the copy runs
+            result = real(argv, *args, **kwargs)
+            if argv[0] == tools.MACOS_CP:
+                (self.webapps / "node_modules" / "theirs").mkdir(parents=True)
+                (self.webapps / "node_modules" / "theirs" / "index.js").write_text("2\n")
+            return result
+
+        with mock.patch.object(tools, "run", run):
+            text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            f"node_modules: not prepared: copied, but not moved to {self.webapps / 'node_modules'}: "), text)
+        self.assertEqual((self.webapps / "node_modules" / "theirs" / "index.js").read_text(), "2\n")
+        self.assertEqual(list(self.webapps.glob(".node_modules.*")), [])
+
+    def test_a_webapps_the_take_cannot_read_fails_no_take(self):
+        self.assertFalse(self.take()[1])  # a worktree an earlier claim left, taken again as a new claim
+        pepfleet.forget_claim(7)
+        self.broker.claims.discard(7)
+        self.webapps.chmod(0o600)
+        self.addCleanup(self.webapps.chmod, 0o755)
+        text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertNotIn("node_modules", text)
+
+    def test_a_multiline_error_is_one_line(self):
+        self.lock_differs()
+        get = self.store.get
+
+        def token(kind, issue=None):
+            if kind == "ado":
+                raise pepfleet.FleetError("<html>\n<title>502 Bad Gateway</title>\n</html>")
+            return get(kind, issue)
+
+        with mock.patch.object(self.store, "get", token):
+            text, failed = self.take()
+        self.assert_claim_kept(text, failed)
+        self.assertTrue(self.node_line(text).startswith(
+            "node_modules: not prepared: no Azure DevOps token for the package feed: <html> <title>502 Bad "
+            f"Gateway</title> </html>. Install it in {self.webapps} with "), text)
+
     def test_a_renewed_claim_keeps_the_node_modules_of_its_worktree(self):
         self.assertFalse(self.take()[1])
         text, failed = self.take()

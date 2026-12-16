@@ -35,7 +35,7 @@ When the worktree has `webapps/package.json`, `fleet_take_task` prepares `webapp
 
 Either may take 900 s. A worktree that has a `webapps/node_modules` already, as a renewed claim's may, keeps it as it is. The clone copies the checkout's `node_modules` as it is, and the take fast-forwards a clean checkout's `main` before: a checkout whose `node_modules` was installed for an older `bun.lock` gives the worktree those outdated packages, and `bun install` in the worktree's `webapps/` brings them up to date.
 
-A failure fails no take: it is one line of the answer, `node_modules: not prepared: <why>`, with the command that installs them by hand, and leaves no `webapps/node_modules` behind. The claim, its worktree and the prompt stay. A failed clone is not followed by an install.
+A failure fails no take: it is one line of the answer, `node_modules: not prepared: <why>`, with the command that installs them by hand, and leaves no `webapps/node_modules` of its own behind. The claim, its worktree and the prompt stay. A failed clone is not followed by an install.
 
 ## Removing a worktree
 

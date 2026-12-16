@@ -906,9 +906,9 @@ class Fleet:
         """The take's line on the worktree's webapps/node_modules, None for a worktree without webapps/package.json.
         One the worktree has already, as a renewed claim's may, stays as it is. Else a copy-on-write clone of the
         checkout's when package.json and bun.lock match it, or a frozen bun install. A failure is the line and leaves
-        no node_modules, so the claim and its worktree stay and a later install starts clean."""
+        no node_modules of its own, so the claim and its worktree stay and a later install starts clean."""
         webapps = worktree / WEBAPPS
-        if not (webapps / "package.json").is_file():
+        if not os.path.isfile(webapps / "package.json"):  # False, not an error, for a webapps it cannot read
             return None
         target = webapps / "node_modules"
         if os.path.lexists(target):
@@ -927,13 +927,13 @@ class Fleet:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
         if why is None:
             return f"node_modules: {done}"
-        shutil.rmtree(target, ignore_errors=True)
+        why = " ".join(why.split())  # one line, whatever the broker's or a tool's error text holds
         return (f"node_modules: not prepared: {why}. Install it in {webapps} with "
                 f"`PDX_FEED_TOKEN=$(pep-fleet-token ado --issue {issue}) bun install --frozen-lockfile`")
 
     def _bun_install(self, mise: str, webapps: Path, issue: int) -> str | None:
         """`bun install --frozen-lockfile` in webapps with the claim's Azure DevOps token for the package feed, which
-        lives in bun's environment alone: None, or why it failed."""
+        lives in bun's environment alone: None, or why it failed. A failed install leaves no node_modules."""
         try:
             token = self.store.get("ado", issue)["token"]
         except FleetError as error:
@@ -946,7 +946,11 @@ class Fleet:
         path = os.pathsep.join([*bins, pepfleet.tool_env(brew_bins())["PATH"]])
         result = run(["bun", "install", "--frozen-lockfile"], cwd=str(webapps), timeout=NODE_MODULES_SECONDS,
                      extra_env={"PATH": path, "PDX_FEED_TOKEN": token})
-        return failure(result).replace(token, "<token>") if result.returncode else None
+        if not result.returncode:
+            return None
+        # Only after bun ran: a clone leaves nothing at node_modules, and what is there then is not the step's.
+        shutil.rmtree(webapps / "node_modules", ignore_errors=True)
+        return failure(result).replace(token, "<token>")
 
     def _issue(self, issue: int) -> tuple:
         """The issue's title and URL from GitHub, with the claim's token."""
