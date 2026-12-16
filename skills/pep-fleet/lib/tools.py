@@ -140,9 +140,9 @@ TOOLS = [
          "issue": {"type": "integer", "minimum": 1, "description": "The claimed issue."},
          "remove_worktree": {"type": "boolean",
                              "description": "Also remove the claim's worktree with git worktree remove, and its "
-                                            "local branch, when git status lists nothing in it and every commit "
-                                            "of its HEAD is on a branch of origin; otherwise the answer says why "
-                                            "it stays."}}}},
+                                            "local branch, when git status lists nothing in it, it is on the "
+                                            "claim's branch and every commit of its HEAD is on a branch of origin; "
+                                            "otherwise the answer says why it stays."}}}},
 ]
 NAMES = {tool["name"] for tool in TOOLS}
 
@@ -1116,8 +1116,9 @@ def counted(count: int, noun: str) -> str:
 
 def remove_worktree_of(record: dict) -> str:
     """fleet_release's line on the claim's worktree when asked to remove it. A clean worktree, where git status lists
-    nothing, untracked files counted and ignored ones not, whose HEAD is on origin after a fetch, goes with git
-    worktree remove and then its branch. Anything else keeps it, and the line says why."""
+    nothing, untracked files counted and ignored ones not, on the claim's branch, whose HEAD is on origin after a
+    fetch, goes with git worktree remove and then its branch, at the commit checked. Anything else keeps it, and the
+    line says why."""
     worktree = record.get("worktree")
     if not isinstance(worktree, str) or not worktree:
         return "no worktree removed: this machine has no record of the claim's worktree"
@@ -1131,29 +1132,37 @@ def remove_worktree_of(record: dict) -> str:
     paths = len(changed.stdout.splitlines())
     if paths:
         return f"{stays}, as git status lists {counted(paths, 'changed or untracked path')} in it"
+    branch, current = record.get("branch"), branch_of(path)
+    if not isinstance(branch, str) or not branch or current != branch:
+        on = f"it is on {current}" if current else "its HEAD is detached"
+        return f"{stays}, as {on}, not on the claim's branch {branch}"
     checkout = Path(record.get("checkout") or pepfleet.checkout_path())
     # Fetched as fleet_take_task fetches, with the checkout's own credentials: a pushed branch, or one a merged pull
     # request brought into the base branch, is then on origin.
     fetched = git(checkout, "fetch", "--prune", "--quiet", "origin", check=False)
     if fetched.returncode:
         return f"{stays}, as without a fetch it is not known whether its commits are on origin: {git_reason(fetched)}"
-    ahead = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes=origin", check=False)
-    if ahead.returncode or not ahead.stdout.strip().isdigit():
+    head = git(path, "rev-parse", "--verify", "-q", "HEAD", check=False)
+    sha = head.stdout.strip()
+    ahead = git(path, "rev-list", "--count", sha, "--not", "--remotes=origin", check=False) if sha else head
+    if head.returncode or ahead.returncode or not ahead.stdout.strip().isdigit():
         return f"{stays}, as git rev-list failed there: {git_reason(ahead)}"
     commits = int(ahead.stdout)
     if commits:
         return f"{stays}, as {counted(commits, 'commit')} of its HEAD {'is' if commits == 1 else 'are'} on no " \
                "branch of origin"
-    branch = branch_of(path)
+    # A take of the issue since the release may have found this worktree and made it its own.
+    again = pepfleet.read_claim(record["issue"]) if isinstance(record.get("issue"), int) else None
+    if again and again.get("worktree") == worktree:
+        return f"{stays}, as a new claim on #{record['issue']} holds it"
     # Without --force, so git refuses a worktree that changed since the check.
     removed = git(checkout, "worktree", "remove", worktree, check=False)
     if removed.returncode:
         return f"{stays}, as git worktree remove failed: {git_reason(removed)}"
-    if not branch:
-        return f"removed the worktree {worktree}, which had no branch checked out"
-    deleted = git(checkout, "branch", "-D", branch, check=False)
+    # Only at the commit checked: a commit made since the check keeps the branch.
+    deleted = git(checkout, "update-ref", "-d", f"refs/heads/{branch}", sha, check=False)
     if deleted.returncode:
-        return f"removed the worktree {worktree}; its branch {branch} stays, as git branch -D failed: " \
+        return f"removed the worktree {worktree}; its branch {branch} stays, as git update-ref -d failed: " \
                f"{git_reason(deleted)}"
     return f"removed the worktree {worktree} and its branch {branch}"
 

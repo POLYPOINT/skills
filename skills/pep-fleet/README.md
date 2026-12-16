@@ -39,12 +39,13 @@ A failure fails no take: it is one line of the answer, `node_modules: not prepar
 
 ## Removing a worktree
 
-`fleet_release` with `remove_worktree: true` removes the claim's worktree with `git worktree remove`, which never forces, and then deletes the branch checked out there with `git branch -D`, when both hold:
+`fleet_release` with `remove_worktree: true` removes the claim's worktree with `git worktree remove`, which never forces, and then deletes the claim's branch at the commit it checked, when all three hold:
 
 - it is clean: `git status` lists nothing in it. An untracked file keeps it; a file `.gitignore` covers, such as `node_modules`, does not, and goes with it.
+- it is on the claim's branch. One switched to another branch, or to a detached HEAD, stays.
 - it is pushed: after a `git fetch --prune` in the checkout, every commit of its HEAD is on a branch of origin. A branch pushed through the broker is, and so is one whose pull request was merged with a merge commit and whose branch was deleted on origin. One that was squashed or rebased into its base branch is not, and stays.
 
-Otherwise the worktree and its branch stay, and the answer says why: the number of changed or untracked paths, the number of commits on no branch of origin, a fetch that failed, or the git error. A worktree that stays fails no release. A release the broker does not answer stops before the worktree, and keeps the claim's record for the next try. Without `remove_worktree`, the answer says the worktree stays, as before. The release deletes the claim's record, which names the worktree, so a later release cannot find it: remove it then with `git worktree remove` and `git branch -D` in the checkout.
+Otherwise the worktree and its branch stay, and the answer says why: the number of changed or untracked paths, the branch it is on, the number of commits on no branch of origin, a fetch that failed, a new claim on the issue that took the worktree while the release ran, or the git error. A commit made in it after the check keeps the branch, and the answer says so. A worktree that stays fails no release. A release the broker does not answer stops before the worktree, and keeps the claim's record for the next try. Without `remove_worktree`, the answer says the worktree stays, as before. The release deletes the claim's record, which names the worktree, so a later release cannot find it: remove it then with `git worktree remove` and `git branch -D` in the checkout.
 
 ## Waiting on a claim
 

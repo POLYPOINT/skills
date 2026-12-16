@@ -1676,6 +1676,50 @@ class RemoveWorktreeTest(FleetCase):
         self.assertEqual(tools.git(self.box.checkout, "rev-parse", "--verify", "-q",
                                    f"refs/remotes/origin/{self.branch}", check=False).returncode, 1)
 
+    def test_a_commit_made_after_the_check_keeps_the_branch_and_the_commit(self):
+        real = tools.git
+
+        def git(directory, *args, **kwargs):  # a session in the worktree commits as the removal starts
+            if args[:2] == ("worktree", "remove"):
+                self.late = self.commit("late.txt")
+            return real(directory, *args, **kwargs)
+
+        with mock.patch.object(tools, "git", git):
+            text, failed = self.release(remove_worktree=True)
+        self.assert_released(text, failed)
+        self.assertTrue(text.splitlines()[-1].startswith(
+            f"removed the worktree {self.worktree}; its branch {self.branch} stays, as git update-ref -d failed: "),
+            text)
+        self.assertEqual(self.box.git("rev-parse", f"refs/heads/{self.branch}", cwd=self.box.checkout), self.late)
+
+    def test_a_worktree_a_new_claim_took_during_the_release_stays(self):
+        real = tools.git
+
+        def git(directory, *args, **kwargs):  # a take in another session reuses the worktree meanwhile
+            result = real(directory, *args, **kwargs)
+            if args[:1] == ("fetch",):
+                pepfleet.write_claim({**self.record, "session": "the new claim's"})
+            return result
+
+        with mock.patch.object(tools, "git", git):
+            text, failed = self.release(remove_worktree=True)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines()[-1], f"the worktree {self.worktree} stays, as a new claim on #7 holds it")
+        self.assertTrue(self.worktree.is_dir())
+        self.assertTrue(self.has_branch())
+
+    def test_a_worktree_on_another_branch_stays_with_both_branches(self):
+        self.box.git("switch", "-q", "-c", "maintenance", "origin/main", cwd=self.worktree)
+        self.assert_stays(*self.release(remove_worktree=True),
+                          f"it is on maintenance, not on the claim's branch {self.branch}")
+        self.assertEqual(self.box.git("branch", "--list", "maintenance", cwd=self.box.checkout).strip("* +"),
+                         "maintenance")
+
+    def test_a_worktree_with_a_detached_head_stays(self):
+        self.box.git("switch", "-q", "--detach", cwd=self.worktree)
+        self.assert_stays(*self.release(remove_worktree=True),
+                          f"its HEAD is detached, not on the claim's branch {self.branch}")
+
     def test_a_removal_git_refuses_keeps_the_worktree_and_the_release(self):
         self.box.git("worktree", "lock", "--reason", "in use", str(self.worktree), cwd=self.box.checkout)
         text, failed = self.release(remove_worktree=True)
