@@ -830,7 +830,6 @@ class Fleet:
             if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
                 raise FleetError(f"the broker named no task: {json.dumps(task)}")
         earlier = pepfleet.read_claim(issue)  # taken on this machine before, maybe in a session at work
-        held = earlier is not None
         asked = time.time()  # a release noted before it ended no window the broker's answer names
         statuses = []
         try:
@@ -847,7 +846,7 @@ class Fleet:
         # A take sent again after a server error may find the claim its first attempt made or a session's at work, and
         # cannot tell which: it counts as renewed, as a release after a later failure would end that session's claim.
         retried = len(statuses) > 1
-        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and (held or retried))
+        renewed = claimed.get("result") == "renewed" or ("result" not in claimed and (earlier is not None or retried))
         here = same_window(earlier, claimed)
         renewal = None
         if renewed:
@@ -859,13 +858,14 @@ class Fleet:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             if renewed:
-                since = "it was yours before"
-                if retried and not here:
+                if here:
+                    since = "it was yours before"
+                elif retried:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
                              "attempt may have made it, or a session elsewhere holds it, whose claim a fleet_release "
                              "here ends too")
-                elif not here:
-                    since = (f"it was yours before, and with no record of it here a session on "
+                else:
+                    since = ("it was yours before, and with no record of it here a session on "
                              f"{claimed_from(claimed) or 'another machine'} may be at work on it, whose claim a "
                              "fleet_release here ends too")
                 raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as {since}; "
