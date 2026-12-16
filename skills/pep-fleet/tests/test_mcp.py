@@ -6,7 +6,9 @@ import queue
 import stat
 import subprocess
 import sys
+import threading
 import unittest
+from unittest import mock
 
 from tests.support import BIN, FleetCase, ServerProcess, pepfleet, server
 
@@ -137,9 +139,20 @@ class WaitBesideOtherToolsTest(FleetCase):
 
     def test_a_status_call_is_answered_while_a_wait_runs(self):
         pepfleet.write_claim({"issue": 7, "branch": "7-task", "worktree": str(self.box.root / "work-7-task")})
+        read, polled = pepfleet.read_claim, threading.Event()
+
+        def read_claim(n):  # the wait's first read, which finds the claim held
+            record = read(n)
+            polled.set()
+            return record
+
+        patcher = mock.patch.object(pepfleet, "read_claim", read_claim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.server = server.Server(self.fleet)
         self.server.out = Answers()
         self.call(1, "fleet_wait", {"issues": [7], "timeout": 60})
+        self.assertTrue(polled.wait(30))
         self.call(2, "fleet_status", {})
         status = self.server.out.messages.get(timeout=30)
         self.assertEqual(status["id"], 2)
