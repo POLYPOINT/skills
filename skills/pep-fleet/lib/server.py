@@ -33,10 +33,11 @@ from pepfleet import BrokerError, FleetError  # noqa: E402
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = ("Tools for taking PEP fleet tasks on this machine through the fleet's broker: fleet_setup once, "
                 "fleet_health to check, fleet_take_task to claim a task and make its worktree, fleet_status, "
-                "fleet_wait to wait until a held claim stops, and fleet_release.")
-# Tools that read this machine's claim records only and run beside the others: under the tool lock, a fleet_wait
-# would hold up every other call of the session for its whole wait.
-UNLOCKED = frozenset({"fleet_wait"})
+                "fleet_wait to wait until a held claim stops, fleet_preflight in a claim's worktree to have the "
+                "broker run the pre-flight of the claim's branch, and fleet_release.")
+# Tools that wait and run beside the others: under the tool lock, a fleet_wait or a fleet_preflight would hold up
+# every other call of the session for its whole wait. Neither writes this machine's state.
+UNLOCKED = frozenset({"fleet_wait", "fleet_preflight"})
 
 
 def log(text: str) -> None:

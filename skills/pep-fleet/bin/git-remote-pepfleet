@@ -24,7 +24,6 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 
@@ -33,7 +32,6 @@ from pepfleet import FleetError  # noqa: E402
 
 PUSH_SECONDS = 600
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 OID = re.compile(r"[0-9a-f]{64}")
 POINTER_LIMIT = 1024  # git-lfs reads no blob of this size or larger as a pointer
 POINTER_KEYS = ("version", "oid", "size")
@@ -78,16 +76,7 @@ class Helper:
 
     def list_remote(self) -> dict:
         """GitHub's main and the issue's branches, {ref: sha}."""
-        url = pepfleet.repository_url(pepfleet.ask_token("github")["repository"])
-        base = pepfleet.git_base()
-        listed = git("-c", f"credential.{base}.helper=", "-c", f"credential.{base}.helper=pepfleet",
-                     "ls-remote", "--heads", url, "refs/heads/main", f"refs/heads/{self.issue}-*")
-        remote = {}
-        for line in listed.stdout.splitlines():
-            sha, _, ref = line.partition("\t")
-            if SHA.fullmatch(sha) and ref:
-                remote[ref] = sha
-        return remote
+        return pepfleet.github_heads(self.issue, pepfleet.ask_token("github")["repository"])
 
     def push(self, spec: str) -> str:
         source, _, target = spec.lstrip("+").partition(":")
@@ -116,15 +105,15 @@ class Helper:
                 raise FleetError(f"push the branch as itself: {source} is at {sha[:9]}, {target} at "
                                  f"{local[:9] or 'nothing'}")
         lease = self.cas.get(target) or None
-        if lease is not None and not SHA.fullmatch(lease):
+        if lease is not None and not pepfleet.SHA.fullmatch(lease):
             raise FleetError(f"the lease {lease} is no commit id")
         if lease is not None and set(lease) == {"0"}:
             lease = None  # "the branch must not exist": git checked that against the list already
         if self.dry_run:
             return
         remote = self.remote if self.remote is not None else self.list_remote()
-        exclude, held = self._exclusions(target, sha, remote)
-        body, content_type = self._bundle(target, exclude), "application/octet-stream"
+        exclude, held = pepfleet.bundle_exclusions(target, sha, remote)
+        body, content_type = pepfleet.make_bundle(target, exclude), "application/octet-stream"
         # GitHub holds the objects of a tip it has; sending those of main's tip could pass the broker's LFS limit.
         objects = [] if held else lfs_objects(sha, exclude)
         if objects:
@@ -136,36 +125,6 @@ class Helper:
               f" ({answer.get('result') or 'pushed'})"
               + (f", {uploaded} LFS object{'' if uploaded == 1 else 's'} uploaded" if type(uploaded) is int else ""),
               file=sys.stderr, flush=True)
-
-    @staticmethod
-    def _exclusions(ref: str, sha: str, remote: dict) -> tuple:
-        """The commits the bundle and its LFS objects leave out, what GitHub has of the branch and of main, and
-        whether GitHub has the tip itself."""
-        exclude = []
-        for candidate in (remote.get(ref), remote.get("refs/heads/main"),
-                          git("rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()):
-            if candidate and candidate not in exclude and \
-                    git("cat-file", "-e", f"{candidate}^{{commit}}", check=False).returncode == 0:
-                exclude.append(candidate)
-        if sha in exclude:
-            # GitHub has the tip already, as for a new branch at main's tip: the commit itself goes. Leaving the
-            # tip out instead would bundle the whole history, which the broker refuses.
-            return git("rev-parse", f"{sha}^@").stdout.split(), True
-        return exclude, False
-
-    @staticmethod
-    def _bundle(ref: str, exclude: list) -> bytes:
-        """A bundle of ref alone, without the excluded commits."""
-        handle, path = tempfile.mkstemp(prefix="pep-fleet-", suffix=".bundle")
-        os.close(handle)
-        try:
-            made = git("bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in exclude], check=False)
-            if made.returncode:
-                raise FleetError(f"no bundle of {ref}: {pepfleet.failure(made)}")
-            with open(path, "rb") as stream:
-                return stream.read()
-        finally:
-            os.unlink(path)
 
 
 def git_batch(args: list, data: bytes) -> bytes:

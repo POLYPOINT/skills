@@ -37,11 +37,11 @@ class ServerTest(FleetCase):
         answer = self.server.ask(3, "ping")
         self.assertEqual(answer, {"jsonrpc": "2.0", "id": 3, "result": {}})
 
-    def test_tools_list_names_the_six_tools_with_their_schemas(self):
+    def test_tools_list_names_the_seven_tools_with_their_schemas(self):
         tools = self.server.ask(4, "tools/list")["result"]["tools"]
         self.assertEqual([tool["name"] for tool in tools],
                          ["fleet_setup", "fleet_health", "fleet_take_task", "fleet_status", "fleet_wait",
-                          "fleet_release"])
+                          "fleet_preflight", "fleet_release"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
@@ -51,6 +51,11 @@ class ServerTest(FleetCase):
         wait = next(tool for tool in tools if tool["name"] == "fleet_wait")
         self.assertEqual(wait["inputSchema"]["required"], ["issues"])
         self.assertEqual(wait["inputSchema"]["properties"]["issues"]["items"], {"type": "integer", "minimum": 1})
+        preflight = next(tool for tool in tools if tool["name"] == "fleet_preflight")
+        self.assertEqual(sorted(preflight["inputSchema"]["properties"]), ["sha", "timeout"])
+        self.assertNotIn("required", preflight["inputSchema"])
+        self.assertFalse(preflight["inputSchema"]["additionalProperties"])
+        self.assertIn("not the working tree", preflight["description"])
         setup = next(tool for tool in tools if tool["name"] == "fleet_setup")
         self.assertEqual(setup["inputSchema"]["properties"]["references"]["additionalProperties"], {"type": "string"})
         self.assertIn("references", setup["description"])
