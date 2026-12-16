@@ -32,6 +32,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -63,6 +64,8 @@ TAILSCALE_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 RENEW_EVERY = 2 * 3600
 NO_SERVER = ("no pep-fleet MCP server runs on this machine: start a Claude Code session with the pep-fleet plugin, "
              "which starts one")
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # a commit id, SHA-1 or SHA-256
+BUNDLE_SECONDS = 600
 
 _broker = None  # this process's broker URL, once found
 
@@ -557,6 +560,60 @@ def is_clone_of(origin: str, repository: str) -> bool:
     if ssh:
         return bare(ssh.group(1)).lower() == repository.lower()
     return bare(origin.strip()) == bare(repository_url(repository))
+
+
+# --- a bundle of a claim's branch, as a push and a pre-flight send it ---------------------------------------------
+
+def git_at(cwd: str | None, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    """git in cwd, or in this process's directory for None, as git runs a remote helper with GIT_DIR set."""
+    result = run(["git", *args], cwd=cwd, timeout=BUNDLE_SECONDS)
+    if check and result.returncode:
+        raise FleetError(failure(result))
+    return result
+
+
+def github_heads(issue: int, repository: str, cwd: str | None = None) -> dict:
+    """GitHub's main and the issue's branches, {ref: sha}, listed with the broker's read token."""
+    url = repository_url(repository)
+    base = git_base()
+    listed = git_at(cwd, "-c", f"credential.{base}.helper=", "-c", f"credential.{base}.helper=pepfleet",
+                    "ls-remote", "--heads", url, "refs/heads/main", f"refs/heads/{issue}-*")
+    remote = {}
+    for line in listed.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if SHA.fullmatch(sha) and ref:
+            remote[ref] = sha
+    return remote
+
+
+def bundle_exclusions(ref: str, sha: str, remote: dict, cwd: str | None = None) -> tuple:
+    """The commits a bundle of ref at sha, and a push's LFS objects, leave out: what GitHub has of the branch and of
+    main, by github_heads' remote. The second item says whether GitHub has the tip itself."""
+    exclude = []
+    known = git_at(cwd, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False).stdout.strip()
+    for candidate in (remote.get(ref), remote.get("refs/heads/main"), known):
+        if candidate and candidate not in exclude and \
+                git_at(cwd, "cat-file", "-e", f"{candidate}^{{commit}}", check=False).returncode == 0:
+            exclude.append(candidate)
+    if sha in exclude:
+        # GitHub has the tip already, as for a new branch at main's tip: the commit itself goes. Leaving the tip out
+        # instead would bundle the whole history, which the broker refuses.
+        return git_at(cwd, "rev-parse", f"{sha}^@").stdout.split(), True
+    return exclude, False
+
+
+def make_bundle(ref: str, exclude: list, cwd: str | None = None) -> bytes:
+    """A bundle of ref alone, without the excluded commits."""
+    handle, path = tempfile.mkstemp(prefix="pep-fleet-", suffix=".bundle")
+    os.close(handle)
+    try:
+        made = git_at(cwd, "bundle", "create", "-q", path, ref, *[f"^{commit}" for commit in exclude], check=False)
+        if made.returncode:
+            raise FleetError(f"no bundle of {ref}: {failure(made)}")
+        with open(path, "rb") as stream:
+            return stream.read()
+    finally:
+        os.unlink(path)
 
 
 # --- the token socket's client ---------------------------------------------------------------------------------
