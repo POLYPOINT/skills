@@ -268,8 +268,9 @@ class Sandbox:
         for name in names:
             self.git("init", "-q", str(Path(self.env["HOME"]) / "repos" / name))
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
-        result = subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True)
+    def git(self, *args: str, cwd: Path | None = None, env: dict | None = None) -> str:
+        result = subprocess.run(["git", *args], cwd=cwd, env={**self.env, **(env or {})}, capture_output=True,
+                                text=True)
         if result.returncode:
             raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
         return result.stdout.rstrip("\n")

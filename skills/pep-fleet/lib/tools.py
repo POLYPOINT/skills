@@ -40,6 +40,10 @@ DISK_FLOOR_GB = 50
 GB = 10 ** 9
 VERSION = re.compile(r"(\d+(?:\.\d+)+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 PINNED = ("claude", "codex")
+PIN_FILE = "_fleet/versions.json"
+# How long a Claude Code or Codex older than the checkout's pin warns after the pin rose above it, before the versions
+# line fails: an update replaces the binary that running task sessions use, so the developer updates between tasks.
+PIN_GRACE_SECONDS = 48 * 3600
 # The whole line of `<name> --version` that gives the tool's own version. A launcher may print other lines, with other
 # programs' versions, around it.
 VERSION_LINES = {"claude": re.compile(rf"^({VERSION.pattern}) \(Claude Code\)$", re.MULTILINE),
@@ -655,7 +659,7 @@ class Fleet:
         add("tailnet", *self._tailnet(whoami, why))
         add("broker", *broker)
         checkout = pepfleet.checkout_path()
-        add("versions", *self._versions(checkout))
+        rows.append(self._versions(checkout))
         add("toolchain", *self._toolchain(checkout))
         docker = docker_answers()
         add("docker", docker, "docker info answers" if docker else "docker info does not answer: start your Docker "
@@ -694,16 +698,17 @@ class Fleet:
             return False, f"logged in as {login}, but the broker sees {whoami.get('login')}"
         return True, f"running, logged in as {login}"
 
-    def _versions(self, checkout: Path) -> tuple:
-        """Claude Code and Codex against the checkout's pin. One newer than its pin passes with a note, as a
-        developer's own tools update ahead of the pin."""
-        pin = pepfleet.read_json(checkout / "_fleet" / "versions.json")
-        if not isinstance(pin, dict):
-            return False, f"no _fleet/versions.json in {checkout}: run fleet_setup"
-        newer, at_pin, problems, notes = [], [], [], []
+    @staticmethod
+    def _versions(checkout: Path) -> tuple:
+        """The versions row: Claude Code and Codex against the checkout's pin. One newer than its pin passes with a
+        note, as a developer's own tools update ahead of the pin. One older than its pin warns while the pin has
+        stood above it for less than PIN_GRACE_SECONDS, and fails from then on."""
+        pins = pepfleet.read_json(checkout / PIN_FILE)
+        if not isinstance(pins, dict):
+            return FAIL, "versions", f"no {PIN_FILE} in {checkout}: run fleet_setup"
+        newer, at_pin, behind, problems, notes = [], [], [], [], []
         for name in PINNED:
-            entry = pin.get(name)
-            pinned = entry.get("version") if isinstance(entry, dict) else None
+            pinned = pinned_version(pins, name)
             version = tool_version(name)
             numbers, pinned_numbers = version_numbers(version), version_numbers(pinned)
             if version is None and name == "codex":
@@ -712,12 +717,17 @@ class Fleet:
                 newer.append(f"{name} {version} (newer than the pinned {pinned})")
             elif numbers and version == pinned:
                 at_pin.append(f"{name} {version}")
+            elif numbers and pinned_numbers and numbers < pinned_numbers:
+                state, part = behind_pin(checkout, name, version, pinned)
+                (behind if state == WARN else problems).append(part)
             else:
                 problems.append(f"{name} {version or 'missing'} (pinned {pinned})")
         if problems:
-            return False, "; ".join(problems + newer + notes)
+            return FAIL, "versions", "; ".join(problems + behind + newer + notes)
+        if behind:
+            return WARN, "versions", "; ".join(behind + newer + notes)
         versions = newer + ([", ".join(at_pin) + " as pinned"] if at_pin else [])
-        return True, "; ".join([", ".join(versions), *notes])
+        return PASS, "versions", "; ".join([", ".join(versions), *notes])
 
     @staticmethod
     def _toolchain(checkout: Path) -> tuple:
@@ -1669,6 +1679,86 @@ def version_numbers(version: object) -> tuple | None:
         return tuple(int(part) for part in match.group(1).split(".")) if match else None
     except ValueError:  # a part longer than int() converts, 4300 digits by default
         return None
+
+
+def pinned_version(pins, name: str):
+    """The version a pin file, as parsed, pins name at: None where it pins none, anything else as the file has it."""
+    entry = pins.get(name) if isinstance(pins, dict) else None
+    return entry.get("version") if isinstance(entry, dict) else None
+
+
+def behind_pin(checkout: Path, name: str, version: str, pinned: str) -> tuple:
+    """(WARN or FAIL, the versions row's part) of a tool older than its pin: a WARN while the pin has stood above it
+    for less than PIN_GRACE_SECONDS, else a FAIL, also where git cannot tell since when."""
+    part = f"{name} {version} (pinned {pinned}"
+    try:
+        rose, end = pin_rise(checkout, name, version_numbers(version))
+    except FleetError as error:
+        return FAIL, f"{part}, but {error})"
+    rose -= rose % 60  # to the minute the line shows, so it turns to FAIL at the minute it names
+    fails, now = rose + PIN_GRACE_SECONDS, time.time()
+    if end and fails > now:
+        return FAIL, (f"{part}, but {checkout} is a shallow clone whose history ends at {end[:9]} of {utc(rose)} "
+                      f"with the pin above it already: run git -C {checkout} fetch --unshallow)")
+    rise = f"the pin rose above it at {utc(rose)}" + (" or before" if end else "")
+    if fails > now:
+        return WARN, f"{part}, {rise}: a FAIL from {utc(fails)})"
+    return FAIL, f"{part}, {rise}: a FAIL since {utc(fails)})"
+
+
+def pin_rise(checkout: Path, name: str, numbers: tuple) -> tuple:
+    """Since when the checkout's pin of name stands above a version of these numbers: (the committer time of the
+    oldest commit on HEAD's first-parent history from which on every pin of name stands above them, None). On main
+    that is the merge that first raised the pin past them, not the branch's commit nor a later rise. The walk takes
+    the commits that changed PIN_FILE from HEAD back, one at a time, and stops at the first that pins name at or
+    below them or not at all. Where a shallow clone's history ends with the pin still above them: (the time of the
+    commit it ends at, that commit). A FleetError says why the history does not tell."""
+    rose, rev = None, "HEAD"
+    while True:
+        # --no-show-signature: log.showSignature would print a signed commit's check above its line.
+        listed = read_history(checkout, "log", "-1", "--first-parent", "--no-show-signature", "--format=%H %ct %P", rev,
+                              "--", PIN_FILE).split()
+        pinned = pinned_version(pins_at(checkout, listed[0]), name) if listed else None
+        pinned_numbers = version_numbers(pinned)
+        if not (pinned_numbers and pinned_numbers > numbers):
+            if rose is None:
+                raise FleetError(f"HEAD's {PIN_FILE} pins {pinned}, so no commit dates the rise")
+            return rose, None
+        sha, rose, parents = listed[0], int(listed[1]), listed[2:]
+        if not parents:
+            return rose, (sha if cut_off(checkout, sha) else None)
+        rev = parents[0]
+
+
+def pins_at(checkout: Path, sha: str):
+    """The pin file as commit sha holds it, parsed: None where the commit holds none or no JSON there."""
+    path = f"{sha}:{PIN_FILE}"
+    if git(checkout, "rev-parse", "-q", "--verify", path, timeout=60, check=False).returncode == 1:
+        return None
+    try:
+        return json.loads(read_history(checkout, "cat-file", "blob", path))
+    except ValueError:
+        return None
+
+
+def cut_off(checkout: Path, sha: str) -> bool:
+    """Whether a commit git walks as having no parent names one in its object: where a shallow clone's history
+    ends, unlike a repository's first commit."""
+    header = read_history(checkout, "cat-file", "commit", sha).split("\n\n", 1)[0]
+    return any(line.startswith("parent ") for line in header.splitlines())
+
+
+def read_history(checkout: Path, *args: str) -> str:
+    """The output of a git command that reads the checkout's history; a FleetError with git's reason when it fails."""
+    result = git(checkout, *args, timeout=60, check=False)
+    if result.returncode:
+        raise FleetError(f"git {args[0]} in {checkout} failed: {git_reason(result)}")
+    return result.stdout
+
+
+def utc(seconds: float) -> str:
+    """A time as a line shows it to the developer, to the minute: 2026-12-16 04:30 UTC."""
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
 
 
 def newer_plugin() -> str | None:
