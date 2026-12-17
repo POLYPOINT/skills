@@ -1701,8 +1701,9 @@ def pin_rise(checkout: Path, name: str, numbers: tuple) -> tuple:
     commit it ends at, that commit). A FleetError says why the history does not tell."""
     rose, rev = None, "HEAD"
     while True:
-        listed = read_history(checkout, "log", "-1", "--first-parent", "--format=%H %ct %P", rev, "--",
-                              PIN_FILE).split()
+        # --no-show-signature: log.showSignature would print a signed commit's check above its line.
+        listed = read_history(checkout, "log", "-1", "--first-parent", "--no-show-signature", "--format=%H %ct %P", rev,
+                              "--", PIN_FILE).split()
         pinned = pinned_version(pins_at(checkout, listed[0]), name) if listed else None
         pinned_numbers = version_numbers(pinned)
         if not (pinned_numbers and pinned_numbers > numbers):

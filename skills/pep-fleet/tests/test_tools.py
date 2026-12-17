@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import stat
+import subprocess
 import threading
 import time
 import unittest
@@ -359,6 +360,18 @@ class HealthTest(FleetCase):
         self.assertFalse(failed, "\n".join(lines))
         self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", merged)
                          + "; " + warning("codex", CODEX, "0.130.1", merged))
+
+    def test_a_rise_in_a_signed_commit_warns_where_git_log_shows_signatures(self):
+        key = self.box.root / "signing"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, timeout=60)
+        for name, value in (("gpg.format", "ssh"), ("user.signingKey", f"{key}.pub"), ("commit.gpgSign", "true"),
+                            ("log.showSignature", "true")):
+            self.box.git("config", "--global", name, value)
+        rose = self.main_pins(47, claude="2.1.335", codex="0.130.1")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", rose)
+                         + "; " + warning("codex", CODEX, "0.130.1", rose))
 
     def test_each_tool_counts_from_its_own_rise_and_a_failing_one_fails_the_line(self):
         codex_rose = self.main_pins(49, claude=CLAUDE, codex="0.130.1")
