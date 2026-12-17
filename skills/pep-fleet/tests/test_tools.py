@@ -5,6 +5,7 @@ import collections
 import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -15,12 +16,34 @@ from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
 
-from tests.support import (HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, Listener, load_script, pepfleet,
-                           refused_port, run_hook, server, session_of, stamp, tools, usage)
+from tests.support import (CLAUDE, CODEX, HOOK, LOGIN, PINS, RELEASE, FakeBroker, FleetCase, Listener, load_script,
+                           pepfleet, refused_port, run_hook, server, session_of, stamp, tools, usage)
 from tests.test_usage import OPUS, Session, tokens
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
+HOURS = 3600
+# How long a version older than its pin warns after the pin rose above it.
+GRACE = 48 * HOURS
+
+
+def utc(seconds: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
+def warning(tool: str, version: str, pinned: str, rose: int) -> str:
+    """The versions part of a tool older than a pin that rose above it at rose, less than 48 hours ago."""
+    return f"{tool} {version} (pinned {pinned}, the pin rose above it at {utc(rose)}: a FAIL from {utc(rose + GRACE)})"
+
+
+def failing(tool: str, version: str, pinned: str, rose: int) -> str:
+    """The versions part of a tool older than a pin that rose above it at rose, 48 hours ago or more."""
+    return f"{tool} {version} (pinned {pinned}, the pin rose above it at {utc(rose)}: a FAIL since {utc(rose + GRACE)})"
+
+
+def dated(when: int) -> dict:
+    """git's environment for a commit with this committer time."""
+    return {"GIT_COMMITTER_DATE": f"@{when} +0000"}
 
 
 class HealthTest(FleetCase):
@@ -48,12 +71,28 @@ class HealthTest(FleetCase):
         """What the fake tool answers to --version."""
         (self.box.root / "versions" / tool).write_text(output + "\n")
 
-    def main_pins(self, **versions):
-        """A main, here and on GitHub, whose _fleet/versions.json pins these versions."""
+    def write_pins(self, **versions):
+        """The checkout's _fleet/versions.json, pinning these versions."""
         pin = {tool: {"version": version} for tool, version in versions.items()}
         (self.box.checkout / "_fleet" / "versions.json").write_text(json.dumps(pin))
-        self.box.git("commit", "-q", "-a", "-m", "other pins", cwd=self.box.checkout)
+
+    def main_pins(self, hours_ago: float = 0, **versions) -> int:
+        """A main, here and on GitHub, whose _fleet/versions.json pins these versions in a commit of hours_ago; that
+        commit's committer time."""
+        self.write_pins(**versions)
+        when = int(time.time() - hours_ago * HOURS)
+        self.box.git("commit", "-q", "-a", "-m", "other pins", cwd=self.box.checkout, env=dated(when))
         self.box.git("push", "-q", "origin", "main", cwd=self.box.checkout)
+        return when
+
+    def first_commit_time(self) -> int:
+        """The committer time of main's first commit, whose pins are the installed versions."""
+        return int(self.box.git("log", "-1", "--format=%ct", "--max-parents=0", "HEAD", cwd=self.box.checkout))
+
+    def shallow_checkout(self, depth: int) -> None:
+        """The checkout cloned again with the last depth commits of main only."""
+        shutil.rmtree(self.box.checkout)
+        self.box.git("clone", "-q", "--depth", str(depth), "file://" + str(self.box.github), str(self.box.checkout))
 
     def listening(self):
         listener = Listener()
@@ -273,33 +312,153 @@ class HealthTest(FleetCase):
                                                   "codex 0.100.0 (newer than the pinned 0.99.0)")
 
     def test_an_older_version_that_sorts_last_as_text_fails(self):
-        self.main_pins(claude="2.1.100", codex="0.100.0")
+        self.main_pins(100, claude="2.1.99", codex="0.99.0")
+        rose = self.main_pins(49, claude="2.1.100", codex="0.100.0")
         self.prints_version("claude", "2.1.99 (Claude Code)")
         self.prints_version("codex", "codex-cli 0.99.0")
         checks, _, failed = self.health()
         self.assertTrue(failed)
-        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude 2.1.99 (pinned 2.1.100); codex 0.99.0 "
-                                                  "(pinned 0.100.0)")
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("claude", "2.1.99", "2.1.100", rose)
+                         + "; " + failing("codex", "0.99.0", "0.100.0", rose))
 
-    def test_a_claude_older_than_its_pin_fails(self):
+    def test_versions_older_than_pins_that_rose_47_hours_ago_warn_and_fail_no_health(self):
+        rose = self.main_pins(47, claude="2.1.335", codex="0.130.1")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", rose)
+                         + "; " + warning("codex", CODEX, "0.130.1", rose))
+        self.assertEqual([line.split(":")[0] for line in lines][:4],
+                         ["PASS tailnet", "PASS broker", "WARN versions", "PASS toolchain"])
+
+    def test_versions_older_than_pins_that_rose_49_hours_ago_fail(self):
+        rose = self.main_pins(49, claude="2.1.335", codex="0.130.1")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("claude", CLAUDE, "2.1.335", rose)
+                         + "; " + failing("codex", CODEX, "0.130.1", rose))
+
+    def test_the_window_counts_from_the_first_rise_past_the_installed_version_not_the_latest(self):
+        rose = self.main_pins(60, claude="2.1.335", codex="0.130.1")
+        self.main_pins(1, claude="2.1.336", codex="0.130.2")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("claude", CLAUDE, "2.1.336", rose)
+                         + "; " + failing("codex", CODEX, "0.130.2", rose))
+
+    def test_the_window_starts_at_the_merge_that_raised_the_pin_not_at_the_branch_commit(self):
+        checkout = self.box.checkout
+        self.box.git("checkout", "-q", "-b", "raise-pins", cwd=checkout)
+        self.write_pins(claude="2.1.335", codex="0.130.1")
+        self.box.git("commit", "-q", "-a", "-m", "raise the pins", cwd=checkout,
+                     env=dated(int(time.time()) - 49 * HOURS))
+        self.box.git("checkout", "-q", "main", cwd=checkout)
+        merged = int(time.time()) - 47 * HOURS
+        self.box.git("merge", "-q", "--no-ff", "-m", "Merge raise-pins", "raise-pins", cwd=checkout, env=dated(merged))
+        self.box.git("push", "-q", "origin", "main", cwd=checkout)
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", merged)
+                         + "; " + warning("codex", CODEX, "0.130.1", merged))
+
+    def test_each_tool_counts_from_its_own_rise_and_a_failing_one_fails_the_line(self):
+        codex_rose = self.main_pins(49, claude=CLAUDE, codex="0.130.1")
+        claude_rose = self.main_pins(47, claude="2.1.335", codex="0.130.1")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("codex", CODEX, "0.130.1", codex_rose)
+                         + "; " + warning("claude", CLAUDE, "2.1.335", claude_rose))
+
+    def test_the_walk_stops_at_the_first_commit_that_pins_at_or_below_the_installed_version(self):
+        self.main_pins(100, claude="2.1.300", codex="0.120.0")
+        self.main_pins(90, claude="2.1.310", codex="0.125.0")
+        self.main_pins(80, claude=CLAUDE, codex=CODEX)
+        rose = self.main_pins(47, claude="2.1.335", codex="0.130.1")
+        head, below = self.box.git("rev-parse", "HEAD", "HEAD~1", cwd=self.box.checkout).split()
+        with mock.patch.object(tools, "pins_at", wraps=tools.pins_at) as read:
+            checks, _, _ = self.health()
+        self.assertEqual([call.args[1] for call in read.call_args_list], [head, below, head, below])
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", rose)
+                         + "; " + warning("codex", CODEX, "0.130.1", rose))
+
+    def test_a_claude_older_than_the_pin_of_the_first_commit_warns_from_that_commit(self):
         self.prints_version("claude", "2.1.333 (Claude Code)")
-        checks, _, failed = self.health()
-        self.assertTrue(failed)
-        self.assertEqual(checks["FAIL versions"], "FAIL versions: claude 2.1.333 (pinned 2.1.334)")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"],
+                         "WARN versions: " + warning("claude", "2.1.333", CLAUDE, self.first_commit_time()))
 
-    def test_a_codex_older_than_its_pin_fails(self):
+    def test_a_codex_older_than_the_pin_of_the_first_commit_warns_from_that_commit(self):
         self.prints_version("codex", "codex-cli 0.129.0")
-        checks, _, failed = self.health()
-        self.assertTrue(failed)
-        self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.129.0 (pinned 0.130.0)")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"],
+                         "WARN versions: " + warning("codex", "0.129.0", CODEX, self.first_commit_time()))
 
     def test_an_older_codex_beside_a_newer_claude_fails_and_names_both(self):
+        rose = self.main_pins(49, claude=CLAUDE, codex="0.130.1")
         self.prints_version("claude", "2.1.400 (Claude Code)")
-        self.prints_version("codex", "codex-cli 0.129.0")
         checks, _, failed = self.health()
         self.assertTrue(failed)
-        self.assertEqual(checks["FAIL versions"], "FAIL versions: codex 0.129.0 (pinned 0.130.0); claude 2.1.400 "
-                                                  "(newer than the pinned 2.1.334)")
+        self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("codex", CODEX, "0.130.1", rose)
+                         + "; claude 2.1.400 (newer than the pinned 2.1.334)")
+
+    def test_an_older_claude_beside_no_codex_warns_and_keeps_the_codex_note(self):
+        rose = self.main_pins(1, claude="2.1.335", codex=CODEX)
+        os.unlink(self.box.fakes / "codex")
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", rose)
+                         + "; no codex, so a task's Codex review goes back to the fleet")
+
+    def test_a_history_git_cannot_read_fails_and_names_why(self):
+        self.main_pins(1, claude="2.1.335", codex="0.130.1")
+        checkout = self.box.checkout
+        os.rename(checkout / ".git", self.box.root / "moved-git")
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(checkout.parent)
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        why = rf"but git log in {re.escape(str(checkout))} failed: fatal: [^;]+"
+        self.assertRegex(checks["FAIL versions"], rf"^FAIL versions: claude {re.escape(CLAUDE)} \(pinned 2\.1\.335, "
+                                                  rf"{why}\); codex {re.escape(CODEX)} \(pinned 0\.130\.1, {why}\)$")
+
+    def test_a_pin_only_the_working_tree_raises_fails_as_no_commit_dates_its_rise(self):
+        self.write_pins(claude="2.1.335", codex="0.130.1")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"],
+                         f"FAIL versions: claude {CLAUDE} (pinned 2.1.335, but HEAD's _fleet/versions.json pins "
+                         f"{CLAUDE}, so no commit dates the rise); codex {CODEX} (pinned 0.130.1, but HEAD's "
+                         f"_fleet/versions.json pins {CODEX}, so no commit dates the rise)")
+
+    def test_a_shallow_history_that_ends_with_the_pin_above_fails_within_the_window(self):
+        rose = self.main_pins(1, claude="2.1.335", codex="0.130.1")
+        self.shallow_checkout(1)
+        checkout = self.box.checkout
+        head = self.box.git("rev-parse", "--short=9", "HEAD", cwd=checkout)
+        ends = (f"but {checkout} is a shallow clone whose history ends at {head} of {utc(rose)} with the pin above "
+                f"it already: run git -C {checkout} fetch --unshallow")
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        self.assertEqual(checks["FAIL versions"], f"FAIL versions: claude {CLAUDE} (pinned 2.1.335, {ends}); codex "
+                                                  f"{CODEX} (pinned 0.130.1, {ends})")
+
+    def test_a_shallow_history_that_ends_with_the_pin_above_past_the_window_fails(self):
+        rose = self.main_pins(49, claude="2.1.335", codex="0.130.1")
+        self.shallow_checkout(1)
+        checks, _, failed = self.health()
+        self.assertTrue(failed)
+        since = f"the pin rose above it at {utc(rose)} or before: a FAIL since {utc(rose + GRACE)}"
+        self.assertEqual(checks["FAIL versions"], f"FAIL versions: claude {CLAUDE} (pinned 2.1.335, {since}); codex "
+                                                  f"{CODEX} (pinned 0.130.1, {since})")
+
+    def test_a_shallow_history_that_reaches_a_pin_at_the_installed_version_warns(self):
+        self.main_pins(100, claude=CLAUDE, codex=CODEX)
+        rose = self.main_pins(1, claude="2.1.335", codex="0.130.1")
+        self.shallow_checkout(2)
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual(checks["WARN versions"], "WARN versions: " + warning("claude", CLAUDE, "2.1.335", rose)
+                         + "; " + warning("codex", CODEX, "0.130.1", rose))
 
     def test_a_prerelease_of_the_pinned_version_is_not_newer_and_fails(self):
         self.prints_version("codex", "codex-cli 0.130.0-alpha.1")
@@ -325,11 +484,12 @@ class HealthTest(FleetCase):
 
     def test_another_programs_version_beside_the_tools_own_is_not_read(self):
         launcher = "Now using node v22.18.0 (npm v10.9.2)"
+        first = self.first_commit_time()
         for tool, own, line in (
-                ("claude", "2.1.333 (Claude Code)", "FAIL versions: claude 2.1.333 (pinned 2.1.334)"),
+                ("claude", "2.1.333 (Claude Code)", "WARN versions: " + warning("claude", "2.1.333", CLAUDE, first)),
                 ("claude", "", "FAIL versions: claude unreadable (pinned 2.1.334)"),
                 ("claude", "2.1.334 (Claude Code)", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned"),
-                ("codex", "codex-cli 0.129.0", "FAIL versions: codex 0.129.0 (pinned 0.130.0)"),
+                ("codex", "codex-cli 0.129.0", "WARN versions: " + warning("codex", "0.129.0", CODEX, first)),
                 ("codex", "", "FAIL versions: codex unreadable (pinned 0.130.0)"),
                 ("codex", "codex-cli 0.130.0", "PASS versions: claude 2.1.334, codex 0.130.0 as pinned")):
             with self.subTest(tool=tool, own=own):
