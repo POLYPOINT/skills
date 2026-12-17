@@ -1665,7 +1665,10 @@ def tool_version(name: str) -> str | None:
 def version_numbers(version: object) -> tuple | None:
     """The numeric parts of a version, which compare as numbers: 2.1.100 is above 2.1.99. None for anything else."""
     match = VERSION.fullmatch(version) if isinstance(version, str) else None
-    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    try:
+        return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    except ValueError:  # a part longer than int() converts, 4300 digits by default
+        return None
 
 
 def newer_plugin() -> str | None:
@@ -1675,7 +1678,10 @@ def newer_plugin() -> str | None:
     as a later Claude Code may change it."""
     running = pepfleet.plugin_version()
     newest, numbers = None, version_numbers(running)
-    listing = pepfleet.read_json(pepfleet.claude_dir() / INSTALLED_PLUGINS)
+    try:
+        listing = pepfleet.read_json(pepfleet.claude_dir() / INSTALLED_PLUGINS)
+    except RecursionError:  # JSON nested deeper than the parser goes
+        listing = None
     plugins = listing.get("plugins") if isinstance(listing, dict) else None
     if numbers is None or not isinstance(plugins, dict):
         return None

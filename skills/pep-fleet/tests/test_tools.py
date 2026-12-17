@@ -218,6 +218,9 @@ class HealthTest(FleetCase):
             "another cache folder": {"version": 2, "plugins": {"pep-fleet@other-skills": [
                 self.install("0.10.0", self.cached_plugin("0.10.0", "other-skills"))]}},
             "a folder in its place": "folder",
+            "nested deeper than the JSON parser goes": "[" * 100000,
+            "a version part longer than int() reads": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {**newer, "version": "1" * 5000 + ".0.0"}]}},  # int() reads 4300 digits by default
         }
         for case, listing in cases.items():
             with self.subTest(case):
@@ -615,6 +618,21 @@ class TakeTaskTest(FleetCase):
         self.assertFalse(failed, text)
         self.assertNotIn("plugin", text)
         self.assertEqual(text.splitlines()[-3:-1], [f"SSH key: {pepfleet.key_file(7)}", ""])
+
+    def test_a_list_of_installs_this_plugin_cannot_read_fails_no_take(self):
+        self.runs_plugin("0.9.0")
+        cases = {"nested deeper than the JSON parser goes": "[" * 100000,
+                 "a version part longer than int() reads": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                     self.install("1" * 5000 + ".0.0", self.cached_plugin("0.10.0"))]}}}
+        for case, listing in cases.items():  # the first takes #7, the second renews that claim
+            with self.subTest(case):
+                self.installed_plugins(listing)
+                text, failed = self.take(issue=7)
+                self.assertFalse(failed, text)
+                self.assertNotIn("plugin", text)
+                self.assertEqual(text.splitlines()[-3:-1], [f"SSH key: {pepfleet.key_file(7)}", ""])
+                self.assertIn(7, self.broker.claims)
+                self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
 
     def base_branch(self, name):
         """A branch name on GitHub, one commit on top of main, as the base branch of #7; its sha."""
