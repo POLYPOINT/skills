@@ -791,9 +791,9 @@ class FleetCase(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(listing if isinstance(listing, str) else json.dumps(listing))
 
-    def installed(self, *installs: dict, key: str = "pep-fleet@polypoint-skills") -> None:
-        """An installed_plugins.json in the form Claude Code writes, with these installs under key."""
-        self.installed_plugins({"version": 2, "plugins": {key: list(installs)}})
+    def installed(self, *installs: dict) -> None:
+        """An installed_plugins.json in the form Claude Code writes, with these installs under pep-fleet's key."""
+        self.installed_plugins({"version": 2, "plugins": {"pep-fleet@polypoint-skills": list(installs)}})
 
 
 class ServerProcess:
