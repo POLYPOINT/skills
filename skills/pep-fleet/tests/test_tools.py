@@ -23,6 +23,12 @@ from tests.test_usage import OPUS, Session, tokens
 
 Usage = collections.namedtuple("Usage", "total used free")
 PLENTY = Usage(500 * 10 ** 9, 300 * 10 ** 9, 200 * 10 ** 9)
+# The checks of a ready machine, in their order.
+READY = ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker", "PASS envs", "PASS env reach",
+         "PASS disk", "PASS checkout", "PASS token", "PASS reference repos", "capabilities"]
+# The plugin line of a server at 0.9.0 when Claude Code has installed 0.10.0, which sorts first as text.
+NEWER_PLUGIN = ("WARN plugin: this session's MCP server runs pep-fleet 0.9.0, and Claude Code has installed 0.10.0; a "
+                "new session loads 0.10.0")
 HOURS = 3600
 # How long a version older than its pin warns after the pin rose above it.
 GRACE = 48 * HOURS
@@ -113,10 +119,7 @@ class HealthTest(FleetCase):
     def test_a_ready_machine_passes_every_line_in_order(self):
         checks, lines, failed = self.health()
         self.assertFalse(failed, "\n".join(lines))
-        self.assertEqual([line.split(":")[0] for line in lines],
-                         ["PASS tailnet", "PASS broker", "PASS versions", "PASS toolchain", "PASS docker", "PASS envs",
-                          "PASS env reach", "PASS disk", "PASS checkout", "PASS token", "PASS reference repos",
-                          "capabilities"])
+        self.assertEqual([line.split(":")[0] for line in lines], READY)
         self.assertIn(f"logged in as {LOGIN}", checks["PASS tailnet"])
         self.assertIn(f"{self.broker.url} knows you as {LOGIN}, a lender", checks["PASS broker"])
         self.assertIn("claude 2.1.334, codex 0.130.0 as pinned", checks["PASS versions"])
@@ -202,6 +205,101 @@ class HealthTest(FleetCase):
         self.assertFalse(failed)
         self.assertTrue(checks["WARN reference repos"].startswith(f"WARN reference repos: p2 and ansible missing in "
                                                                   f"{repos}: run fleet_setup"))
+
+    def test_a_pep_fleet_installed_newer_than_the_servers_warns_and_fails_no_health(self):
+        self.runs_plugin("0.9.0")
+        self.installed(self.install("0.10.0"))
+        checks, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual([line.split(":")[0] for line in lines], [*READY[:-1], "WARN plugin", "capabilities"])
+        self.assertEqual(checks["WARN plugin"], NEWER_PLUGIN)
+        self.assertEqual(checks["capabilities"], "capabilities: docker, deploymate")
+
+    def test_the_highest_install_beside_the_server_is_named(self):
+        self.runs_plugin("0.9.0")
+        elsewhere = self.cached_plugin("0.12.0", "other-skills")
+        self.installed(self.install("0.10.0"), self.install("0.11.0"), self.install("0.10.1"),
+                       self.install("0.12.0", elsewhere))
+        checks, _, failed = self.health()
+        self.assertFalse(failed)
+        self.assertEqual(checks["WARN plugin"], "WARN plugin: this session's MCP server runs pep-fleet 0.9.0, and "
+                                                "Claude Code has installed 0.11.0; a new session loads 0.11.0")
+
+    def test_a_pep_fleet_installed_at_or_below_the_servers_version_gives_no_line(self):
+        self.runs_plugin("0.10.0")
+        for version in ("0.10.0", "0.9.0"):  # 0.9.0 sorts last as text
+            with self.subTest(installed=version):
+                self.installed(self.install(version))
+                _, lines, failed = self.health()
+                self.assertFalse(failed, "\n".join(lines))
+                self.assertEqual([line.split(":")[0] for line in lines], READY)
+
+    def test_a_list_of_installs_this_plugin_cannot_read_or_without_one_beside_the_server_gives_no_line(self):
+        self.runs_plugin("0.9.0")
+        newer = self.install("0.10.0")
+        listed = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins" / "installed_plugins.json"
+        cases = {
+            "no file": None,
+            "not JSON": '{"version": 2, "plugins": {"pep-fleet@polypoint-skills": [',
+            "a JSON list": [newer],
+            "plugins a list": {"version": 2, "plugins": [newer]},
+            "one install, not a list": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": newer}},
+            "an install a list": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [list(newer.values())]}},
+            "no installPath": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {name: value for name, value in newer.items() if name != "installPath"}]}},
+            "a relative installPath": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {**newer, "installPath": "plugins/cache/polypoint-skills/pep-fleet/0.10.0"}]}},
+            "a NUL in installPath": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {**newer, "installPath": newer["installPath"] + "\0"}]}},
+            "a version number": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [{**newer, "version": 10}]}},
+            "no version": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {name: value for name, value in newer.items() if name != "version"}]}},
+            "another plugin's key": {"version": 2, "plugins": {"pep-fleet-beta@polypoint-skills": [newer]}},
+            "another cache folder": {"version": 2, "plugins": {"pep-fleet@other-skills": [
+                self.install("0.10.0", self.cached_plugin("0.10.0", "other-skills"))]}},
+            "a folder in its place": "folder",
+            "nested deeper than the JSON parser goes": "[" * 100000,
+            "a version part longer than int() reads": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                {**newer, "version": "1" * 5000 + ".0.0"}]}},  # int() reads 4300 digits by default
+        }
+        for case, listing in cases.items():
+            with self.subTest(case):
+                if listed.is_dir():
+                    listed.rmdir()
+                listed.unlink(missing_ok=True)
+                if listing == "folder":
+                    listed.mkdir(parents=True)
+                elif listing is not None:
+                    self.installed_plugins(listing)
+                _, lines, failed = self.health()
+                self.assertFalse(failed, "\n".join(lines))
+                self.assertEqual([line.split(":")[0] for line in lines], READY)
+
+    def test_a_server_run_from_outside_a_plugin_cache_finds_no_install_beside_it(self):
+        self.installed(self.install("99.0.0"))
+        _, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual([line.split(":")[0] for line in lines], READY)
+
+    def test_with_a_plugin_cache_dir_set_the_installs_listed_in_that_plugins_root_are_read(self):
+        for root in (str(self.box.root / "plugin-cache"), "~/plugin-cache"):
+            with self.subTest(root), mock.patch.dict(os.environ, {"CLAUDE_CODE_PLUGIN_CACHE_DIR": root}):
+                self.runs_plugin("0.9.0")
+                self.installed(self.install("0.10.0"))
+                checks, lines, failed = self.health()
+                self.assertFalse(failed, "\n".join(lines))
+                self.assertEqual(checks["WARN plugin"], NEWER_PLUGIN)
+
+    def test_with_a_plugin_cache_dir_set_the_config_folders_list_of_installs_is_not_read(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.box.root / "plugin-cache")}):
+            self.runs_plugin("0.9.0")
+            listed = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins" / "installed_plugins.json"
+            listed.parent.mkdir(parents=True)
+            listed.write_text(json.dumps({"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                self.install("0.10.0")]}}))
+            _, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual([line.split(":")[0] for line in lines], READY)
 
     def own(self, name: str) -> Path:
         """A git checkout of the developer's own outside ~/repos."""
@@ -699,6 +797,44 @@ class TakeTaskTest(FleetCase):
         worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
         self.assertEqual(text.splitlines()[-1], f"Start Claude Code in {worktree} and say: Run task #7 with the "
                                                 f"`task` skill. Your claim session id is {session_of(7)}.")
+
+    def test_a_pep_fleet_installed_newer_than_the_servers_is_named_ahead_of_the_last_lines(self):
+        self.runs_plugin("0.9.0")
+        self.installed(self.install("0.10.0"))
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        worktree = self.worktree(7, "pep-a-tidy-up-of-the-dienste-popup-which")
+        self.assertEqual(text.splitlines()[-5:], [
+            "pushes: `git push origin 7-pep-a-tidy-up-of-the-dienste-popup-which` goes through the broker; "
+            "`--force-with-lease` forces",
+            f"SSH key: {pepfleet.key_file(7)}",
+            NEWER_PLUGIN,
+            "",
+            f"Start Claude Code in {worktree} and say: Run task #7 with the `task` skill. Your claim session id is "
+            f"{session_of(7)}."])
+
+    def test_a_pep_fleet_installed_below_the_servers_version_is_not_named(self):
+        self.runs_plugin("0.10.0")
+        self.installed(self.install("0.9.0"))
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertNotIn("plugin", text)
+        self.assertEqual(text.splitlines()[-3:-1], [f"SSH key: {pepfleet.key_file(7)}", ""])
+
+    def test_a_list_of_installs_this_plugin_cannot_read_fails_no_take(self):
+        self.runs_plugin("0.9.0")
+        cases = {"nested deeper than the JSON parser goes": "[" * 100000,
+                 "a version part longer than int() reads": {"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                     self.install("1" * 5000 + ".0.0", self.cached_plugin("0.10.0"))]}}}
+        for case, listing in cases.items():  # the first takes #7, the second renews that claim
+            with self.subTest(case):
+                self.installed_plugins(listing)
+                text, failed = self.take(issue=7)
+                self.assertFalse(failed, text)
+                self.assertNotIn("plugin", text)
+                self.assertEqual(text.splitlines()[-3:-1], [f"SSH key: {pepfleet.key_file(7)}", ""])
+                self.assertIn(7, self.broker.claims)
+                self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
 
     def base_branch(self, name):
         """A branch name on GitHub, one commit on top of main, as the base branch of #7; its sha."""
@@ -1494,6 +1630,14 @@ class ReleaseDuringTakeTest(FleetCase):
         self.assert_gone()
         self.assertEqual(self.broker.reports[0][1]["claimed_at"], self.broker.windows[7][-1])
         self.assertEqual(usage.pending(), [window])  # the release's report knew no worktree
+        self.assert_told_released(text)
+
+    def test_a_take_released_meanwhile_names_a_newer_pep_fleet_ahead_of_its_last_line(self):
+        self.runs_plugin("0.9.0")
+        self.installed(self.install("0.10.0"))
+        text, failed = self.take_racing(self.fleet_release)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[-2], NEWER_PLUGIN)
         self.assert_told_released(text)
 
     def test_a_fleet_release_before_the_take_notes_its_reused_worktree_leaves_the_sessions_there_to_report(self):

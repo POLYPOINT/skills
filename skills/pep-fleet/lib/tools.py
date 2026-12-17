@@ -79,6 +79,9 @@ ADO_URLS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"(?P<repo>[^/]+)",
 ))
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
+# Claude Code's list of the plugins it installed, in its plugins root: under "plugins", each "<name>@<marketplace>"
+# names a list of installs, each with its installPath and version.
+INSTALLED_PLUGINS = "installed_plugins.json"
 # The worktree's package workspace, whose node_modules a take prepares, and how long its clone or install may take.
 WEBAPPS = "webapps"
 NODE_MODULES_SECONDS = 900
@@ -121,9 +124,9 @@ TOOLS = [
     {"name": "fleet_health",
      "description": "Check this machine: tailnet login, broker, tool versions, the checkout's mise toolchain, "
                     "Docker, the broker's env routes, reach to the env VMs, free disk, checkout, read token, "
-                    "reference repos (your own checkouts setup recorded, else ~/repos). One PASS, FAIL or WARN line "
-                    "per check, then the capabilities it offers: docker, and deploymate once the env routes and the "
-                    "reach pass.",
+                    "reference repos (your own checkouts setup recorded, else ~/repos), and whether Claude Code has "
+                    "installed a newer pep-fleet than this server runs. One PASS, FAIL or WARN line per check, then "
+                    "the capabilities it offers: docker, and deploymate once the env routes and the reach pass.",
      "inputSchema": _NONE},
     {"name": "fleet_take_task",
      "description": "Claim a fleet task through the broker and make its worktree with its mise toolchain installed "
@@ -672,6 +675,9 @@ class Fleet:
         except FleetError as error:
             add("token", False, str(error))
         rows.append(self._references())
+        newer = newer_plugin()
+        if newer:
+            rows.append((WARN, "plugin", newer))
         lines = [f"{state} {name}: {detail}" for state, name, detail in rows]
         lines.append("capabilities: " + (", ".join(capabilities(docker, deploymate)) or "none"))
         return "\n".join(lines), any(state == FAIL for state, _, _ in rows)
@@ -1015,15 +1021,19 @@ class Fleet:
             head.append(f"title: not read ({untitled}){named}")
         head += [f"worktree: {worktree} on {branch}, from {start}",
                  "toolchain: mise install done in the worktree", *([modules] if modules else [])]
+        newer = newer_plugin()
+        plugin = [f"{WARN} plugin: {newer}"] if newer else []  # ahead of the last lines, which the skill hands on
         if released is not None:
             self.store.forget(issue)
-            return "\n".join([*head, f"released: #{issue} was released at {released}, while its worktree was being "
-                                     "made, so this machine does not renew the claim. The worktree stays; to work on "
-                                     f"the task, take it again with issue {issue}."])
+            return "\n".join([*head, *plugin, f"released: #{issue} was released at {released}, while its worktree "
+                                              "was being made, so this machine does not renew the claim. The "
+                                              "worktree stays; to work on the task, take it again with issue "
+                                              f"{issue}."])
         return "\n".join([
             *head,
             f"pushes: `git push origin {branch}` goes through the broker; `--force-with-lease` forces",
             f"SSH key: {key}",
+            *plugin,
             "",
             f"Start Claude Code in {worktree} and say: {PROMPT.format(issue=issue, session=session)}",
         ])
@@ -1665,7 +1675,10 @@ def tool_version(name: str) -> str | None:
 def version_numbers(version: object) -> tuple | None:
     """The numeric parts of a version, which compare as numbers: 2.1.100 is above 2.1.99. None for anything else."""
     match = VERSION.fullmatch(version) if isinstance(version, str) else None
-    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    try:
+        return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    except ValueError:  # a part longer than int() converts, 4300 digits by default
+        return None
 
 
 def pinned_version(pins, name: str):
@@ -1746,3 +1759,43 @@ def read_history(checkout: Path, *args: str) -> str:
 def utc(seconds: float) -> str:
     """A time as a line shows it to the developer, to the minute: 2026-12-16 04:30 UTC."""
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
+def newer_plugin() -> str | None:
+    """The detail of the WARN plugin line when Claude Code has installed a newer pep-fleet than the one this server
+    runs, else None. Of the installs its installed_plugins.json lists, those in this server's own plugin cache folder
+    count, the highest version of them. A file missing, unreadable or of a shape this plugin does not know gives None,
+    as a later Claude Code may change it."""
+    running = pepfleet.plugin_version()
+    newest, numbers = None, version_numbers(running)
+    try:
+        listing = pepfleet.read_json(pepfleet.plugins_dir() / INSTALLED_PLUGINS)
+    except RecursionError:  # JSON nested deeper than the parser goes
+        listing = None
+    plugins = listing.get("plugins") if isinstance(listing, dict) else None
+    if numbers is None or not isinstance(plugins, dict):
+        return None
+    folder = str(pepfleet.PLUGIN_ROOT.parent)
+    for key, entries in plugins.items():
+        if not key.startswith("pep-fleet@") or not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path, version = entry.get("installPath"), entry.get("version")
+            found = version_numbers(version)
+            if found and found > numbers and isinstance(path, str) and parent_is(path, folder):
+                newest, numbers = version, found
+    if newest is None:
+        return None
+    return (f"this session's MCP server runs pep-fleet {running}, and Claude Code has installed {newest}; a new "
+            f"session loads {newest}")
+
+
+def parent_is(path: str, folder: str) -> bool:
+    """Whether the absolute path's parent, symlinks resolved, is folder. A path that does not exist compares by as
+    much of it as does."""
+    try:
+        return os.path.isabs(path) and os.path.dirname(os.path.realpath(path)) == folder
+    except ValueError:  # a NUL in the path
+        return False

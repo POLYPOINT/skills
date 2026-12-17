@@ -765,6 +765,42 @@ class FleetCase(unittest.TestCase):
     def lines(self, text: str) -> list:
         return [line for line in text.splitlines() if line.strip()]
 
+    @staticmethod
+    def plugins_root() -> Path:
+        """Where Claude Code keeps its plugin cache and installed_plugins.json: CLAUDE_CODE_PLUGIN_CACHE_DIR where it is
+        set, else plugins in CLAUDE_CONFIG_DIR."""
+        root = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
+        return Path(os.path.expanduser(root)) if root else Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins"
+
+    def cached_plugin(self, version: str, marketplace: str = "polypoint-skills") -> Path:
+        """pep-fleet's folder of version in Claude Code's plugin cache, where an install of it goes."""
+        return self.plugins_root() / "cache" / marketplace / "pep-fleet" / version
+
+    def runs_plugin(self, version: str) -> None:
+        """The MCP server as Claude Code starts it: from the cached folder of version, with that version's manifest."""
+        root = self.cached_plugin(version)
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "pep-fleet", "version": version}))
+        patcher = mock.patch.object(pepfleet, "PLUGIN_ROOT", root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, version: str, path: Path | None = None) -> dict:
+        """An install as Claude Code lists it, in the cached folder of version unless path names another."""
+        return {"scope": "user", "installPath": str(path or self.cached_plugin(version)), "version": version,
+                "installedAt": "2026-12-01T09:00:00.000Z", "lastUpdated": "2026-12-01T09:00:00.000Z",
+                "gitCommitSha": "0" * 40}
+
+    def installed_plugins(self, listing) -> None:
+        """Claude Code's installed_plugins.json in its plugins root: listing as JSON, or a str as the file's text."""
+        path = self.plugins_root() / "installed_plugins.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(listing if isinstance(listing, str) else json.dumps(listing))
+
+    def installed(self, *installs: dict) -> None:
+        """An installed_plugins.json in the form Claude Code writes, with these installs under pep-fleet's key."""
+        self.installed_plugins({"version": 2, "plugins": {"pep-fleet@polypoint-skills": list(installs)}})
+
 
 class ServerProcess:
     """lib/server.py as Claude Code starts it, with a reader for its stdout."""
