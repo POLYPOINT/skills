@@ -338,6 +338,15 @@ class HealthTest(FleetCase):
         self.assertEqual(checks["FAIL versions"], "FAIL versions: " + failing("claude", CLAUDE, "2.1.335", rose)
                          + "; " + failing("codex", CODEX, "0.130.1", rose))
 
+    def test_a_versions_line_fails_from_the_minute_it_names(self):
+        now = int(time.time()) // 60 * 60 + 15
+        rose = now - GRACE + 30  # 45 s into its minute, so the line's FAIL time is in now's minute, 15 s before now
+        self.write_pins(claude="2.1.335")
+        self.box.git("commit", "-q", "-a", "-m", "raise the pin", cwd=self.box.checkout, env=dated(rose))
+        with mock.patch.object(tools.time, "time", return_value=now):
+            row = tools.behind_pin(self.box.checkout, "claude", CLAUDE, "2.1.335")
+        self.assertEqual(row, ("FAIL", failing("claude", CLAUDE, "2.1.335", rose)))
+
     def test_the_window_counts_from_the_first_rise_past_the_installed_version_not_the_latest(self):
         rose = self.main_pins(60, claude="2.1.335", codex="0.130.1")
         self.main_pins(1, claude="2.1.336", codex="0.130.2")

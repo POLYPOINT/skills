@@ -1682,6 +1682,7 @@ def behind_pin(checkout: Path, name: str, version: str, pinned: str) -> tuple:
         rose, end = pin_rise(checkout, name, version_numbers(version))
     except FleetError as error:
         return FAIL, f"{part}, but {error})"
+    rose -= rose % 60  # to the minute the line shows, so it turns to FAIL at the minute it names
     fails, now = rose + PIN_GRACE_SECONDS, time.time()
     if end and fails > now:
         return FAIL, (f"{part}, but {checkout} is a shallow clone whose history ends at {end[:9]} of {utc(rose)} "
