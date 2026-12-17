@@ -241,6 +241,26 @@ class HealthTest(FleetCase):
         self.assertFalse(failed, "\n".join(lines))
         self.assertEqual([line.split(":")[0] for line in lines], READY)
 
+    def test_with_a_plugin_cache_dir_set_the_installs_listed_in_that_plugins_root_are_read(self):
+        for root in (str(self.box.root / "plugin-cache"), "~/plugin-cache"):
+            with self.subTest(root), mock.patch.dict(os.environ, {"CLAUDE_CODE_PLUGIN_CACHE_DIR": root}):
+                self.runs_plugin("0.9.0")
+                self.installed(self.install("0.10.0"))
+                checks, lines, failed = self.health()
+                self.assertFalse(failed, "\n".join(lines))
+                self.assertEqual(checks["WARN plugin"], NEWER_PLUGIN)
+
+    def test_with_a_plugin_cache_dir_set_the_config_folders_list_of_installs_is_not_read(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_PLUGIN_CACHE_DIR": str(self.box.root / "plugin-cache")}):
+            self.runs_plugin("0.9.0")
+            listed = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins" / "installed_plugins.json"
+            listed.parent.mkdir(parents=True)
+            listed.write_text(json.dumps({"version": 2, "plugins": {"pep-fleet@polypoint-skills": [
+                self.install("0.10.0")]}}))
+            _, lines, failed = self.health()
+        self.assertFalse(failed, "\n".join(lines))
+        self.assertEqual([line.split(":")[0] for line in lines], READY)
+
     def own(self, name: str) -> Path:
         """A git checkout of the developer's own outside ~/repos."""
         path = self.box.root / "own" / name

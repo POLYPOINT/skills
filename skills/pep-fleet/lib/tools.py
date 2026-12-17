@@ -75,9 +75,9 @@ ADO_URLS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"(?P<repo>[^/]+)",
 ))
 PASS, FAIL, WARN = "PASS", "FAIL", "WARN"
-# Claude Code's list of the plugins it installed, in its config folder: under "plugins", each "<name>@<marketplace>"
+# Claude Code's list of the plugins it installed, in its plugins root: under "plugins", each "<name>@<marketplace>"
 # names a list of installs, each with its installPath and version.
-INSTALLED_PLUGINS = Path("plugins", "installed_plugins.json")
+INSTALLED_PLUGINS = "installed_plugins.json"
 # The worktree's package workspace, whose node_modules a take prepares, and how long its clone or install may take.
 WEBAPPS = "webapps"
 NODE_MODULES_SECONDS = 900
@@ -1679,7 +1679,7 @@ def newer_plugin() -> str | None:
     running = pepfleet.plugin_version()
     newest, numbers = None, version_numbers(running)
     try:
-        listing = pepfleet.read_json(pepfleet.claude_dir() / INSTALLED_PLUGINS)
+        listing = pepfleet.read_json(pepfleet.plugins_dir() / INSTALLED_PLUGINS)
     except RecursionError:  # JSON nested deeper than the parser goes
         listing = None
     plugins = listing.get("plugins") if isinstance(listing, dict) else None

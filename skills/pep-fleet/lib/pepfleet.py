@@ -139,6 +139,13 @@ def claude_dir() -> Path:
     return Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
 
 
+def plugins_dir() -> Path:
+    """Claude Code's plugins root, which holds its plugin cache and installed_plugins.json: CLAUDE_CODE_PLUGIN_CACHE_DIR
+    where it is set, else plugins in its config folder."""
+    folder = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
+    return Path(os.path.expanduser(folder)) if folder else claude_dir() / "plugins"
+
+
 def plugin_version() -> str:
     """The version of the plugin folder this process runs from."""
     manifest = read_json(PLUGIN_ROOT / ".claude-plugin" / "plugin.json") or {}

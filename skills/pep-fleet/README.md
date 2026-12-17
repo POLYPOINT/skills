@@ -35,7 +35,7 @@ Claude Code starts the plugin's MCP server from the version installed at that mo
 WARN plugin: this session's MCP server runs pep-fleet 0.9.0, and Claude Code has installed 0.10.0; a new session loads 0.10.0
 ```
 
-They read `plugins/installed_plugins.json` in Claude Code's config folder, `CLAUDE_CONFIG_DIR` where it is set, else `~/.claude`. Of the installs it lists under `pep-fleet@<marketplace>`, those in the server's own folder of Claude Code's plugin cache, `plugins/cache/<marketplace>/pep-fleet/`, count, and the highest of their versions is compared with the server's own by the numbers of its parts, so 0.10.0 is above 0.9.0. A file that is missing or cannot be read, one of a form the plugin does not know, as a later Claude Code may write, and a server that runs from a checkout rather than from Claude Code's plugin cache give no line.
+They read `installed_plugins.json` in Claude Code's plugins root, which is `CLAUDE_CODE_PLUGIN_CACHE_DIR` where it is set, else `plugins` in Claude Code's config folder, `CLAUDE_CONFIG_DIR` where it is set, else `~/.claude`. Of the installs it lists under `pep-fleet@<marketplace>`, those in the server's own folder of Claude Code's plugin cache, `cache/<marketplace>/pep-fleet/` in the plugins root, count, and the highest of their versions is compared with the server's own by the numbers of its parts, so 0.10.0 is above 0.9.0. A file that is missing or cannot be read, one of a form the plugin does not know, as a later Claude Code may write, and a server that runs from a checkout rather than from Claude Code's plugin cache give no line.
 
 ## The worktree's node_modules
 

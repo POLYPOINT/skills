@@ -765,9 +765,15 @@ class FleetCase(unittest.TestCase):
         return [line for line in text.splitlines() if line.strip()]
 
     @staticmethod
-    def cached_plugin(version: str, marketplace: str = "polypoint-skills") -> Path:
+    def plugins_root() -> Path:
+        """Where Claude Code keeps its plugin cache and installed_plugins.json: CLAUDE_CODE_PLUGIN_CACHE_DIR where it is
+        set, else plugins in CLAUDE_CONFIG_DIR."""
+        root = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
+        return Path(os.path.expanduser(root)) if root else Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins"
+
+    def cached_plugin(self, version: str, marketplace: str = "polypoint-skills") -> Path:
         """pep-fleet's folder of version in Claude Code's plugin cache, where an install of it goes."""
-        return Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins" / "cache" / marketplace / "pep-fleet" / version
+        return self.plugins_root() / "cache" / marketplace / "pep-fleet" / version
 
     def runs_plugin(self, version: str) -> None:
         """The MCP server as Claude Code starts it: from the cached folder of version, with that version's manifest."""
@@ -784,10 +790,9 @@ class FleetCase(unittest.TestCase):
                 "installedAt": "2026-12-01T09:00:00.000Z", "lastUpdated": "2026-12-01T09:00:00.000Z",
                 "gitCommitSha": "0" * 40}
 
-    @staticmethod
-    def installed_plugins(listing) -> None:
-        """Claude Code's plugins/installed_plugins.json: listing as JSON, or a str as the file's text."""
-        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins" / "installed_plugins.json"
+    def installed_plugins(self, listing) -> None:
+        """Claude Code's installed_plugins.json in its plugins root: listing as JSON, or a str as the file's text."""
+        path = self.plugins_root() / "installed_plugins.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(listing if isinstance(listing, str) else json.dumps(listing))
 
