@@ -44,11 +44,6 @@ def log(text: str) -> None:
     print(f"pep-fleet: {text}", file=sys.stderr, flush=True)
 
 
-def plugin_version() -> str:
-    manifest = pepfleet.read_json(pepfleet.PLUGIN_ROOT / ".claude-plugin" / "plugin.json") or {}
-    return manifest.get("version", "0")
-
-
 class TokenStore:
     """The broker's tokens by kind and issue, held until shortly before they expire. A refusal is held briefly, so
     a kind the broker does not serve does not reach it on every call."""
@@ -212,7 +207,7 @@ class Server:
             self.send({"jsonrpc": "2.0", "id": id_, "result": {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "pep-fleet", "version": plugin_version()},
+                "serverInfo": {"name": "pep-fleet", "version": pepfleet.plugin_version()},
                 "instructions": INSTRUCTIONS}})
         elif method == "ping":
             self.send({"jsonrpc": "2.0", "id": id_, "result": {}})

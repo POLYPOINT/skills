@@ -58,7 +58,7 @@ FIELDS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
 def projects_dir() -> Path:
     """Where Claude Code writes its transcripts: projects/<start directory, encoded>/<session>.jsonl, and a
     subagent's in <session>/subagents/."""
-    return Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")) / "projects"
+    return pepfleet.claude_dir() / "projects"
 
 
 def tally(worktree: str | None, start: float, end: float) -> dict:
