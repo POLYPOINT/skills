@@ -12,6 +12,7 @@ own, so the handshake never waits on the broker.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -31,17 +32,16 @@ from pepfleet import BrokerError, FleetError  # noqa: E402
 # Newest first: an initialize naming one of these gets it back, any other the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = ("Tools for taking PEP fleet tasks on this machine through the fleet's broker: fleet_setup once, "
-                "fleet_health to check, fleet_take_task to claim a task and make its worktree, fleet_status and "
-                "fleet_release.")
+                "fleet_health to check, fleet_take_task to claim a task and make its worktree, fleet_status, "
+                "fleet_wait to wait until a held claim stops, fleet_preflight in a claim's worktree to have the "
+                "broker run the pre-flight of the claim's branch, and fleet_release.")
+# Tools that wait and run beside the others: under the tool lock, a fleet_wait or a fleet_preflight would hold up
+# every other call of the session for its whole wait. Neither writes this machine's state.
+UNLOCKED = frozenset({"fleet_wait", "fleet_preflight"})
 
 
 def log(text: str) -> None:
     print(f"pep-fleet: {text}", file=sys.stderr, flush=True)
-
-
-def plugin_version() -> str:
-    manifest = pepfleet.read_json(pepfleet.PLUGIN_ROOT / ".claude-plugin" / "plugin.json") or {}
-    return manifest.get("version", "0")
 
 
 class TokenStore:
@@ -162,8 +162,8 @@ def error(id_, code: int, message: str) -> dict:
 
 
 class Server:
-    """The MCP side: initialize, ping, tools/list and tools/call. A tool runs in a thread of its own, one at a time,
-    so a ping is answered while a clone runs."""
+    """The MCP side: initialize, ping, tools/list and tools/call. A tool runs in a thread of its own, one at a time
+    but for the UNLOCKED ones, so a ping is answered while a clone runs."""
 
     def __init__(self, fleet: tools.Fleet):
         self.fleet = fleet
@@ -207,7 +207,7 @@ class Server:
             self.send({"jsonrpc": "2.0", "id": id_, "result": {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "pep-fleet", "version": plugin_version()},
+                "serverInfo": {"name": "pep-fleet", "version": pepfleet.plugin_version()},
                 "instructions": INSTRUCTIONS}})
         elif method == "ping":
             self.send({"jsonrpc": "2.0", "id": id_, "result": {}})
@@ -224,7 +224,7 @@ class Server:
     def call(self, id_, params: dict) -> None:
         name = params["name"]
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        with self._tool:
+        with contextlib.nullcontext() if name in UNLOCKED else self._tool:
             try:
                 text, failed = self.fleet.call(name, arguments)
             except Exception as failure:  # a tool's failure is its result, never the server's end

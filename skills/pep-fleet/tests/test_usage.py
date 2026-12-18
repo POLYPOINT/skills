@@ -4,6 +4,7 @@ next start for a claim that lapsed, that only `claim.py release` released, or wh
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
@@ -18,7 +19,8 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tests.support import HOOK, LIB, LOGIN, FleetCase, ServerProcess, load_script, pepfleet, stamp, usage
+from tests.support import (HOOK, LIB, LOGIN, RELEASED_AT, FakeBroker, FleetCase, ServerProcess, load_script,
+                           pepfleet, stamp, usage)
 
 OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
 USAGE = "/v1/donor/claims/7/usage"
@@ -314,6 +316,35 @@ class ReleaseTest(UsageCase):
         window = self.window()
         self.assertEqual(window["reported_until"], window["until"])
 
+    def test_a_report_in_flight_when_the_window_gets_its_worktree_leaves_the_window_due(self):
+        self.broker.claims.add(7)
+        self.broker.windows[7] = [self.claimed_at]
+        ended = time.time()
+        usage.keep(7, self.claimed_at, ended, ending=True)  # a fleet_release that found no record
+        self.session(self.worktree).reply(60, usage=tokens(1)).save()
+        held = threading.Event()
+        self.broker.hold[("POST", USAGE)] = held
+        told = []
+        reporting = threading.Thread(target=lambda: told.append(usage.report(7, self.claimed_at)))
+        reporting.start()
+        deadline = time.time() + 15
+        while not self.broker.seen("POST", USAGE):
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # fleet_take_task's, meanwhile
+        held.set()
+        reporting.join(30)
+        self.assertEqual(told, ["reported no session: none that began in the worktree wrote a message during the "
+                                "claim"])
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        [line] = usage.report_ended()
+        self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
+        self.assertEqual([body["sessions"] for body in self.sent()], [0, 1])
+        usage.keep(7, self.claimed_at, ended + 60, str(self.worktree), ending=True)  # a keep with the same worktree
+        usage.keep(7, self.claimed_at, ended + 60, ending=True)  # and one with none
+        self.assertEqual(self.window()["reported_until"], stamp(ended))
+        self.assertEqual(usage.pending(), [])
+
     def test_no_broker_keeps_the_report_for_the_next_start(self):
         self.hold_claim(until=self.claimed + 1800)
         self.broker.close()
@@ -365,8 +396,9 @@ class ReleaseTest(UsageCase):
 
 
 class ClaimPyReleaseTest(UsageCase):
-    """Claim 7 taken three hours ago with its lease to an hour from now, and released by the task skill's `claim.py
-    release` an hour ago: a message an hour into the claim counts, one half an hour after the release does not."""
+    """Claim 7 taken three hours ago with its lease to an hour from now, released by the broker for the task skill's
+    `claim.py release` an hour ago, and the hook after that Bash call now: a message an hour into the claim counts,
+    one half an hour after the broker's release, before the hook's call, does not."""
 
     def setUp(self):
         super().setUp()
@@ -376,26 +408,34 @@ class ClaimPyReleaseTest(UsageCase):
         self.hold_claim()
         self.session(self.worktree).reply(3600, usage=tokens(1)).reply(2.5 * 3600, usage=tokens(100)).save()
         self.released = self.claimed + 2 * 3600
-        self.claim_py_release(self.released)
         self.counted = {"claimed_at": self.claimed_at, "sessions": 1, "first_message_at": stamp(self.claimed + 3600),
                         "last_message_at": stamp(self.claimed + 3600),
                         "models": {OPUS: {"input": 1, "output": 0, "cache_read": 0, "cache_write_5m": 0,
                                           "cache_write_1h": 0}}}
 
-    def claim_py_release(self, at: float) -> None:
-        """The broker's release for claim.py, which leaves no claim ref, and the hook's end of the claim at at."""
+    def claim_py_release(self, released_at: str | None) -> None:
+        """The broker's release for claim.py, which leaves no claim ref, and the hook after the Bash call: claim.py
+        printed the broker's release time, when the broker names it, and its line that it released #7."""
         self.broker.claims.discard(7)
         self.broker.no_ref.add(7)
-        load_script(HOOK).end(7, at)
+        lines = [FakeBroker.RELEASED.format(n=7)]
+        if released_at is not None:
+            lines.insert(0, RELEASED_AT.format(n=7, time=released_at))
+        event = {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash",
+                 "tool_input": {"command": "python3 _fleet/github/claim.py release 7 --session s"},
+                 "tool_response": {"stdout": "".join(f"{line}\n" for line in lines), "stderr": ""}}
+        load_script(HOOK).main(io.StringIO(json.dumps(event)))
 
-    def test_a_fleet_release_after_it_reports_up_to_that_release(self):
+    def test_a_fleet_release_after_it_reports_up_to_the_brokers_release(self):
+        self.claim_py_release(stamp(self.released))
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertFalse(failed, text)
         self.assertIn("#7: there is no claim ref, nothing to release", text)
         self.assertEqual(self.sent(), [self.counted])
         self.assertEqual(self.window()["until"], stamp(self.released))
 
-    def test_a_fleet_release_the_broker_refuses_after_it_reports_up_to_that_release(self):
+    def test_a_fleet_release_the_broker_refuses_after_it_reports_up_to_the_brokers_release(self):
+        self.claim_py_release(stamp(self.released))
         self.broker.refuse[("DELETE", "/v1/donor/claims/7")] = (409, "#7 has no claim ref, so the claim is gone")
         text, failed = self.fleet.call("fleet_release", {"issue": 7})
         self.assertFalse(failed, text)
@@ -403,12 +443,23 @@ class ClaimPyReleaseTest(UsageCase):
         self.assertEqual(self.sent(), [self.counted])
         self.assertEqual(self.window()["until"], stamp(self.released))
 
-    def test_without_a_fleet_release_the_next_start_reports_up_to_that_release(self):
+    def test_without_a_fleet_release_the_next_start_reports_up_to_the_brokers_release(self):
+        self.claim_py_release(stamp(self.released))
         self.assertEqual(self.window()["until"], stamp(self.released))
         self.assertEqual(usage.report_ended(), [f"#7 from {self.claimed_at}: reported 1 session from "
                                                 f"{stamp(self.claimed + 3600)} to {stamp(self.claimed + 3600)} on "
                                                 f"{OPUS}"])
         self.assertEqual(self.sent(), [self.counted])
+
+    def test_an_older_broker_that_names_no_release_time_ends_the_sum_at_the_hooks_clock(self):
+        before = int(time.time())
+        self.claim_py_release(None)
+        self.assertTrue(before <= pepfleet.parse_time(self.window()["until"]) <= time.time(), self.window())
+        self.assertEqual(usage.report_ended(), [f"#7 from {self.claimed_at}: reported 1 session from "
+                                                f"{stamp(self.claimed + 3600)} to {stamp(self.claimed + 2.5 * 3600)} "
+                                                f"on {OPUS}"])
+        self.assertEqual(self.sent(), [{**self.counted, "last_message_at": stamp(self.claimed + 2.5 * 3600),
+                                        "models": {OPUS: {**self.counted["models"][OPUS], "input": 101}}}])
 
 
 class WindowTest(UsageCase):
@@ -422,6 +473,60 @@ class WindowTest(UsageCase):
         [line] = usage.report_ended()
         self.assertIn(f"#7 from {self.claimed_at}: reported 1 session", line)
         self.assertEqual(self.sent()[0]["models"][OPUS]["input"], 1)
+
+    def test_a_renewal_noted_after_a_release_ends_the_window_no_later_than_the_release(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released, str(self.worktree), ending=True)
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before the release
+        usage.keep(7, self.claimed_at, released + 600, ending=True)  # fleet_release after claim.py release
+        self.assertEqual(self.window()["until"], stamp(released))
+        self.assertEqual([window["claimed_at"] for window in usage.pending()], [self.claimed_at])
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+
+    def test_a_renewal_after_a_lapse_noted_after_the_release_ends_the_window_at_the_release(self):
+        lapsed, released = self.claimed + 1800, self.claimed + 2400
+        self.hold_claim(until=lapsed)
+        usage.keep(7, self.claimed_at, released, ending=True)
+        self.assertEqual(self.window()["until"], stamp(lapsed))
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600)  # the broker renewed after the lapse, then released
+        self.assertEqual(self.window()["until"], stamp(released))
+
+    def test_a_claim_asked_for_a_second_after_the_release_was_noted_drops_it_and_one_asked_sooner_keeps_it(self):
+        self.hold_claim()
+        released = self.claimed + 1800
+        usage.keep(7, self.claimed_at, released + 0.9, str(self.worktree), ending=True)  # noted as second released
+        lease = stamp(time.time() + 4 * 3600)
+        answer = {"claimed_at": self.claimed_at, "message": f"#7: claimed by claude/donor-dev, lease until {lease}"}
+        usage.claimed(7, answer, str(self.worktree), asked=released + 0.999)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)),
+                         (stamp(released), stamp(released)))
+        usage.claimed(7, answer, str(self.worktree))  # the hook's renewal proves nothing
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(released))
+        usage.claimed(7, answer, str(self.worktree), asked=released + 1)
+        self.assertEqual((self.window()["until"], usage.released(7, self.claimed_at)), (lease, None))
+
+    def test_a_claim_asked_for_between_two_releases_drops_the_one_before_and_ends_the_window_at_the_one_after(self):
+        self.hold_claim()
+        before, after = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, before, str(self.worktree), ending=True)  # a late hook's, of another claim
+        usage.keep(7, self.claimed_at, after, str(self.worktree), ending=True)  # while the take made its worktree
+        answer = {"claimed_at": self.claimed_at,
+                  "message": f"#7: claimed by claude/donor-dev, lease until {stamp(time.time() + 4 * 3600)}"}
+        usage.claimed(7, answer, str(self.worktree), asked=before + 1)
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(after), [stamp(after)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(after))
+
+    def test_two_releases_end_the_window_at_the_first_against_a_renewal_noted_after_both(self):
+        self.hold_claim()
+        first, second = self.claimed + 1800, self.claimed + 2400
+        usage.keep(7, self.claimed_at, first, str(self.worktree), ending=True)  # claim.py release, by the hook
+        usage.keep(7, self.claimed_at, second, str(self.worktree), ending=True)  # fleet_release, answered 409
+        usage.keep(7, self.claimed_at, time.time() + 4 * 3600, str(self.worktree))  # answered before both
+        window = self.window()
+        self.assertEqual((window["until"], window["released"]), (stamp(first), [stamp(first), stamp(second)]))
+        self.assertEqual(usage.released(7, self.claimed_at), stamp(first))
 
     def test_the_lease_end_is_the_one_claim_pys_line_names(self):
         now = 1_000_000.0

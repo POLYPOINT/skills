@@ -49,6 +49,14 @@ CLAUDE = "2.1.334"
 CODEX = "0.130.0"
 # The toolchain the seeded main pins in .tool-versions.
 PINS = {"java": "temurin-25.0.4.1+1.0.LTS", "mvnd": "1.0.6", "node": "26.8.1", "bun": "1.4.0"}
+# claim.py's line before the broker's message on a release, with the broker's release time.
+RELEASED_AT = "#{n}: the lend broker released the claim at {time}"
+# The task skill's `claim.py release` of claim 7, as a session runs it.
+RELEASE = "python3 _fleet/github/claim.py release 7 --session s"
+# The machine the fake broker names as a pre-flight run's cube, which fleet_preflight's answer leaves out.
+CUBE = "runner-a"
+# The checkout's note whose "Clone URLs" table names the reference repos' URLs.
+REFERENCE_NOTE = Path("_docs", "10 Knowledge", "Architecture", "Reference Repos.md")
 
 # A fake tool: it notes its name, arguments, directory and MISE_YES in calls.log, then acts as its name says.
 FAKE = r'''#!{python}
@@ -91,6 +99,20 @@ elif name == "git-lfs" and args == ["install", "--local"]:
     subprocess.run(["git", "config", "filter.lfs.process", "git-lfs filter-process"], check=True)
 elif name == "colima":
     open(os.path.join(ROOT, "docker-up"), "w").close()
+elif name == "bun":
+    # A frozen install fills node_modules/ in its directory; bun-token keeps the feed token bun was given.
+    with open(os.path.join(ROOT, "bun-token"), "w") as seen:
+        seen.write(os.environ.get("PDX_FEED_TOKEN", ""))
+    os.makedirs(os.path.join("node_modules", "left-pad"), exist_ok=True)
+    if os.path.exists(os.path.join(ROOT, "bun-fails")):
+        sys.exit("error: GET https://feed.example.com/@pdx/core - 401 for " + os.environ.get("PDX_FEED_TOKEN", ""))
+elif name == "cp":
+    import shutil
+    source, target = args[-2:]
+    if os.path.exists(os.path.join(ROOT, "cp-fails")):
+        os.makedirs(os.path.join(target, "half"))
+        sys.exit(f"cp: {target}/half: No space left on device")
+    shutil.copytree(source, target, symlinks=True)
 elif name in ("claude", "codex"):
     with open(os.path.join(ROOT, "versions", name)) as version:
         print(version.read().strip())
@@ -215,14 +237,46 @@ class Sandbox:
     def docker_up(self) -> None:
         (self.root / "docker-up").touch()
 
-    def git(self, *args: str, cwd: Path | None = None) -> str:
-        result = subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True)
+    def env_peer(self, name: str, ipv4: str = "127.0.0.1", online: bool = True, tags=("tag:deploymate",)) -> dict:
+        """A peer of the tailscale status, an env VM by default."""
+        return {"HostName": name, "Online": online, "Tags": list(tags), "TailscaleIPs": [ipv4, "fd7a:115c:a1e0::1"]}
+
+    def reference_origin(self, name: str) -> Path:
+        """A bare repository of one commit that takes partial clones, as a reference repo's origin."""
+        seed = self.root / "reference-seeds" / name
+        seed.mkdir(parents=True)
+        self.git("init", "-q", cwd=seed)
+        (seed / "README.md").write_text(f"{name}\n")
+        self.git("add", "-A", cwd=seed)
+        self.git("commit", "-q", "-m", name, cwd=seed)
+        bare = self.root / "reference-origins" / f"{name}.git"
+        self.git("clone", "-q", "--bare", str(seed), str(bare))
+        self.git("-C", str(bare), "config", "uploadpack.allowFilter", "true")
+        return bare
+
+    def reference_note(self, urls: dict, checkout: Path | None = None) -> Path:
+        """The checkout's note on the reference repos, with a "Clone URLs" table of the urls."""
+        note = (checkout or self.checkout) / REFERENCE_NOTE
+        note.parent.mkdir(parents=True, exist_ok=True)
+        rows = "".join(f"| `{name}` | {url} |\n" for name, url in urls.items())
+        note.write_text("# Reference repos\n\n- `p2` | not a row | outside the table |\n\n## Clone URLs\n\n"
+                        f"| Checkout | Clone URL |\n| --- | --- |\n{rows}\n## Later\n\n| `ansible` | elsewhere |\n")
+        return note
+
+    def reference_checkouts(self, *names: str) -> None:
+        """Reference checkouts present in ~/repos."""
+        for name in names:
+            self.git("init", "-q", str(Path(self.env["HOME"]) / "repos" / name))
+
+    def git(self, *args: str, cwd: Path | None = None, env: dict | None = None) -> str:
+        result = subprocess.run(["git", *args], cwd=cwd, env={**self.env, **(env or {})}, capture_output=True,
+                                text=True)
         if result.returncode:
             raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
         return result.stdout.rstrip("\n")
 
-    def make_github(self) -> None:
-        """GitHub's repository, bare, with a main of one commit that holds the version pin."""
+    def make_github(self, files: dict | None = None) -> None:
+        """GitHub's repository, bare, with a main of one commit that holds the version pin and the files given."""
         seed = self.root / "seed"
         seed.mkdir()
         self.git("init", "-q", cwd=seed)
@@ -231,6 +285,9 @@ class Sandbox:
             {"claude": {"version": CLAUDE}, "codex": {"version": CODEX}, "t3": {"version": "0.1.9"}}))
         (seed / "README.md").write_text("vinculum\n")
         (seed / ".tool-versions").write_text("".join(f"{tool} {version}\n" for tool, version in PINS.items()))
+        for name, text in (files or {}).items():
+            (seed / name).parent.mkdir(parents=True, exist_ok=True)
+            (seed / name).write_text(text)
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", "seed", cwd=seed)
         self.github.parent.mkdir(parents=True)
@@ -241,6 +298,7 @@ class Sandbox:
         seed = self.root / "seed"
         self.git("checkout", "-q", "-b", branch, "main", cwd=seed)
         for name, text in files.items():
+            (seed / name).parent.mkdir(parents=True, exist_ok=True)
             (seed / name).write_text(text)
         self.git("add", "-A", cwd=seed)
         self.git("commit", "-q", "-m", branch, cwd=seed)
@@ -280,6 +338,12 @@ def load_script(path: Path):
     return module
 
 
+def run_hook(event) -> subprocess.CompletedProcess:
+    """hooks/claim-renew.py run on a hook event: a dict, or its stdin as is."""
+    data = event if isinstance(event, str) else json.dumps(event)
+    return subprocess.run([sys.executable, str(HOOK)], input=data, capture_output=True, text=True, timeout=60)
+
+
 def session_of(n: int) -> str:
     """The claim session the fake broker names for issue n, a UUID as the broker's."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"donor-dev/{REPOSITORY}#{n}"))
@@ -290,7 +354,13 @@ class FakeBroker:
 
     bases names an issue's base branch, main otherwise; omit names the fields a claim answer leaves out, as an older
     broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
-    connection; drop_push closes a push's connection without an answer."""
+    connection; drop_push closes a push's connection without an answer. A donor route refuses a request without the
+    donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
+    before it answers as itself again; with land, each of those requests acts before its failure answer. A kind=ado
+    token comes for a live claim's issue, as from lend-broker; with ado False, as from a broker without Azure DevOps
+    tokens, only kind=github does. A pre-flight's start takes a bundle of the claim's branch, and each read of its run
+    moves the run on to the next of run_states, the last one held; a failed run's or an error's record holds
+    run_tail."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -302,6 +372,7 @@ class FakeBroker:
                        "named_kind": "team developer"}
         self.next = {"issue": 42, "title": "Make the thing work", "url": "https://example.com/issues/42",
                      "kind": "lender", "base_branch": "main"}
+        self.envs = []  # the donor's envs GET /v1/donor/envs lists
         self.titles = {7: "PEP: Ä tidy-up of the Dienste popup, which stays closed when the Planblatt reloads"}
         self.bases = {}
         self.omit = set()
@@ -312,15 +383,25 @@ class FakeBroker:
         self.windows = {}
         self.claimed_at = None
         self.keeps_windows = True
+        # The machine a claim answer says the live window was opened from: null as for a window opened before the
+        # broker kept it; omit "claimed_from" for a broker without the field.
+        self.claimed_from = None
         self.lease = None  # the lease's end claim.py's line names; four hours from now when None
         self.no_ref = set()  # issues whose claim ref a release deleted: claim.py finds nothing to release again
         self.reports = []  # (issue, body) of each usage report taken
         self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
+        self.fail = {}  # (method, path) -> a list of the statuses its next answers take
+        self.land = False
         self.pushes = []
         self.max_bundle = None
         self.drop_push = False
         self.minted = 0
+        self.ado = True
+        self.runs = {}  # sha -> the record of the claim's pre-flight run of the commit, with the states still to come
+        self.run_states = ["passed"]
+        self.run_tail = "preflight: frontend-tests FAILED in 31 s\npreflight: red: frontend-tests, in 412 s"
+        self.preflights = []  # the heads and prerequisites of each start's bundle
         self.lock = threading.Lock()
         broker = self
 
@@ -361,7 +442,8 @@ class FakeBroker:
         length = int(handler.headers.get("Content-Length") or 0)
         entry = {"method": method, "path": parsed.path, "query": query, "length": length,
                  "authorization": handler.headers.get("Authorization"),
-                 "content_type": handler.headers.get("Content-Type")}
+                 "content_type": handler.headers.get("Content-Type"),
+                 "marker": handler.headers.get_all("X-Fleet-Donor")}
         with self.lock:
             self.requests.append(entry)
         if (method, parsed.path) in self.hold:
@@ -372,7 +454,16 @@ class FakeBroker:
             return
         body = handler.rfile.read(length) if length else b""
         entry["body"] = body
-        status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
+        if parsed.path.startswith("/v1/donor/") and entry["marker"] != ["1"]:
+            self.answer(handler, 403, {"error": "the request carries no X-Fleet-Donor: 1"})
+            return
+        with self.lock:
+            failing = self.fail.get((method, parsed.path))
+            failure = failing.pop(0) if failing else None
+        if failure is None or self.land:
+            status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
+        if failure is not None:
+            status, answer = failure, {"error": f"the server answered HTTP {failure} this time"}
         self.answer(handler, status, answer)
 
     @staticmethod
@@ -404,6 +495,8 @@ class FakeBroker:
         parts = path.strip("/").split("/")
         if method == "GET" and path == "/v1/donor/whoami":
             return 200, self.whoami
+        if method == "GET" and path == "/v1/donor/envs":
+            return 200, self.envs
         if method == "GET" and path == "/v1/donor/next":
             if "capabilities" not in query:
                 return 400, {"error": "capabilities is required"}
@@ -420,7 +513,7 @@ class FakeBroker:
                     self.windows.setdefault(n, []).append(self.claimed_at or stamp(time.time()))
                 self.claims.add(n)
                 answer = {**self.claim_answer(n, f"#{n}: claimed by claude/donor-dev, lease until {lease}"), **fields,
-                          "result": result}
+                          "result": result, "claimed_from": self.claimed_from}
                 return 201, {key: value for key, value in answer.items() if key not in self.omit}
             if method == "DELETE" and n in self.no_ref:
                 # The broker ends no window a release ended before, and names none.
@@ -434,8 +527,19 @@ class FakeBroker:
             return 200, {**self.claim_answer(n, f"#{n}: renewed, lease until {lease}"), **fields}
         if method == "POST" and parts[:3] == ["v1", "donor", "claims"] and parts[4:] == ["usage"]:
             return self.usage(int(parts[3]), body)
+        if parts[:3] == ["v1", "donor", "claims"] and parts[4:5] == ["preflight"] and \
+                (method, len(parts)) in (("POST", 5), ("GET", 6)):
+            return self.preflight(int(parts[3]), parts[5] if method == "GET" else None, query, body)
         if method == "POST" and path == "/v1/donor/token":
             kind, issue = query.get("kind"), query.get("issue")
+            if kind == "ado" and self.ado and issue is not None:
+                if int(issue) not in self.claims:
+                    return 403, {"error": f"no live claim of yours on #{issue}"}
+                with self.lock:
+                    self.minted += 1
+                    token = f"ado-{issue}-{self.minted}"
+                return 201, {"token": token, "expires_at": rfc3339(3600), "scope": "vso.code vso.packaging",
+                             "name": f"lend-broker {REPOSITORY}#{issue} dev"}
             if kind != "github":
                 return 400, {"error": "kind=github is the one token the broker mints"}
             if issue is not None and int(issue) not in self.claims:
@@ -495,9 +599,7 @@ class FakeBroker:
                 lfs[oid] = content
         elif content_type != "application/octet-stream":
             return 415, {"error": f"no body of {content_type}"}
-        header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
-        prerequisites = [line[1:41] for line in header if line.startswith("-")]
-        heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
+        heads, prerequisites = bundle_header(body)
         record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites,
                   "content_type": content_type.split(";")[0], "lfs": lfs}
         self.pushes.append(record)
@@ -525,6 +627,77 @@ class FakeBroker:
         answer = {"issue": issue, "branch": ref[len("refs/heads/"):], "sha": sha, "result": "pushed"}
         return 200, answer if lfs is None else {**answer, "lfs": len(lfs)}
 
+    def preflight(self, n: int, sha: str | None, query: dict, body: bytes):
+        """A start of the pre-flight of the claim's branch, sha None, or a read of the run of sha."""
+        if n not in self.claims:
+            return 403, {"error": f"#{n} is not your claim: the broker runs pre-flights only for a live claim"}
+        if sha is not None:
+            record = self.runs.get(sha)
+            if record is None or record["issue"] != n:
+                return 404, {"error": f"the broker holds no pre-flight of {sha} for #{n}"}
+            if record["state"] == "running" and record["states"]:
+                self.end(record, record["states"].pop(0) if len(record["states"]) > 1 else record["states"][0])
+            return 200, self.shown(record)
+        base = query.get("base") or self.bases.get(n, "main")
+        heads, prerequisites = bundle_header(body)
+        self.preflights.append({"heads": heads, "prerequisites": prerequisites})
+        if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{n}-"):
+            return 422, {"error": "the bundle holds one ref, the claim's branch"}
+        with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as stream:
+            stream.write(body)
+        try:
+            verified = subprocess.run(["git", "-C", str(self.box.github), "bundle", "verify", stream.name],
+                                      env=self.box.env, capture_output=True, text=True)
+        finally:
+            os.unlink(stream.name)
+        if verified.returncode:
+            return 422, {"error": "the bundle needs commits that neither main nor the branch on GitHub has"}
+        sha = heads[0][0]
+        going = next((record for record in self.runs.values()
+                      if record["issue"] == n and record["state"] == "running"), None)
+        if going and (going["sha"], going["base"]) == (sha, base):
+            return 202, self.shown(going)
+        held = self.runs.get(sha)
+        if held and (held["state"], held["base"]) == ("passed", base):
+            return 200, self.shown(held)
+        if going:
+            return 409, {"error": f"#{n}'s claim runs one pre-flight at a time, and the one of {going['sha']} on "
+                                  f"{going['base']} runs on {going['cube']}: wait for its end, which GET "
+                                  f"/v1/donor/claims/{n}/preflight/{going['sha']} answers, and start this one again"}
+        self.runs[sha] = {"issue": n, "sha": sha, "base": base, "state": "running", "line": "", "cube": CUBE,
+                          "started_at": stamp(time.time()), "finished_at": None, "tail": "",
+                          "states": list(self.run_states)}
+        return 202, self.shown(self.runs[sha])
+
+    def end(self, record: dict, state: str) -> None:
+        """The run moves on to state."""
+        if state == "running":
+            return
+        record.update(state=state, finished_at=stamp(time.time()))
+        if state == "passed":
+            record["line"] = pass_line(record["sha"], record["base"])
+        else:
+            record["tail"] = self.run_tail
+
+    @staticmethod
+    def shown(record: dict) -> dict:
+        """The record as the broker answers it."""
+        return {key: value for key, value in record.items() if key != "states"}
+
+
+def bundle_header(body: bytes) -> tuple:
+    """(heads, prerequisites) a git bundle's header names: [sha, ref] of each ref, and each prerequisite's sha."""
+    header = body.split(b"\n\n", 1)[0].decode("utf-8", "replace").splitlines()
+    prerequisites = [line[1:41] for line in header if line.startswith("-")]
+    heads = [line.split(" ", 1) for line in header[1:] if line[:1] not in ("-", "@") and " " in line]
+    return heads, prerequisites
+
+
+def pass_line(sha: str, base: str) -> str:
+    """A pass record's line, as the checkout's pre-flight writes it."""
+    return (f"{sha} passed 2026-12-16T10:41:07+0100 on origin/{base} {'b' * 40}: docs 14 s, frontend-checks 298 s; "
+            f"outside _docs/: {'c' * 40} {'d' * 40}")
+
 
 def multipart_parts(content_type: str, body: bytes) -> list:
     """(name, filename, content) of each part of a multipart/form-data body, strict about the CRLFs."""
@@ -548,6 +721,26 @@ def multipart_parts(content_type: str, body: bytes) -> list:
     return parts
 
 
+class Listener:
+    """A TCP port on 127.0.0.1 that takes connections, as an env VM's ssh or Oracle port; closed, it refuses them."""
+
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(16)
+        self.port = self.socket.getsockname()[1]
+
+    def close(self) -> None:
+        self.socket.close()
+
+
+def refused_port() -> int:
+    """A port on 127.0.0.1 nothing listens on."""
+    listener = Listener()
+    listener.close()
+    return listener.port
+
+
 class FleetCase(unittest.TestCase):
     """A sandbox, a fake broker named by PEP_FLEET_BROKER, and this process's environment set to the sandbox's."""
 
@@ -560,8 +753,10 @@ class FleetCase(unittest.TestCase):
         self.box.env["PEP_FLEET_GITHUB_API"] = self.broker.url
         for patcher in (mock.patch.dict(os.environ, self.box.env, clear=True),
                         mock.patch.object(pepfleet, "_broker", None),
+                        mock.patch.object(pepfleet, "RETRY_WAITS", (0, 0, 0)),
                         mock.patch.object(pepfleet, "TAILSCALE_APP_CLI", str(self.box.root / "no-app")),
-                        mock.patch.object(tools, "BREW_PATHS", (str(self.box.homebrew / "brew"),))):
+                        mock.patch.object(tools, "BREW_PATHS", (str(self.box.homebrew / "brew"),)),
+                        mock.patch.object(tools, "WAIT_POLL", 0.02)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.store = server.TokenStore()
@@ -569,6 +764,42 @@ class FleetCase(unittest.TestCase):
 
     def lines(self, text: str) -> list:
         return [line for line in text.splitlines() if line.strip()]
+
+    @staticmethod
+    def plugins_root() -> Path:
+        """Where Claude Code keeps its plugin cache and installed_plugins.json: CLAUDE_CODE_PLUGIN_CACHE_DIR where it is
+        set, else plugins in CLAUDE_CONFIG_DIR."""
+        root = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR")
+        return Path(os.path.expanduser(root)) if root else Path(os.environ["CLAUDE_CONFIG_DIR"]) / "plugins"
+
+    def cached_plugin(self, version: str, marketplace: str = "polypoint-skills") -> Path:
+        """pep-fleet's folder of version in Claude Code's plugin cache, where an install of it goes."""
+        return self.plugins_root() / "cache" / marketplace / "pep-fleet" / version
+
+    def runs_plugin(self, version: str) -> None:
+        """The MCP server as Claude Code starts it: from the cached folder of version, with that version's manifest."""
+        root = self.cached_plugin(version)
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "pep-fleet", "version": version}))
+        patcher = mock.patch.object(pepfleet, "PLUGIN_ROOT", root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, version: str, path: Path | None = None) -> dict:
+        """An install as Claude Code lists it, in the cached folder of version unless path names another."""
+        return {"scope": "user", "installPath": str(path or self.cached_plugin(version)), "version": version,
+                "installedAt": "2026-12-01T09:00:00.000Z", "lastUpdated": "2026-12-01T09:00:00.000Z",
+                "gitCommitSha": "0" * 40}
+
+    def installed_plugins(self, listing) -> None:
+        """Claude Code's installed_plugins.json in its plugins root: listing as JSON, or a str as the file's text."""
+        path = self.plugins_root() / "installed_plugins.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(listing if isinstance(listing, str) else json.dumps(listing))
+
+    def installed(self, *installs: dict) -> None:
+        """An installed_plugins.json in the form Claude Code writes, with these installs under pep-fleet's key."""
+        self.installed_plugins({"version": 2, "plugins": {"pep-fleet@polypoint-skills": list(installs)}})
 
 
 class ServerProcess:
