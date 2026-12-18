@@ -1,0 +1,23 @@
+{
+  "catalogue": "catalogue.example.json",
+  "tree": "tree.example.json",
+  "legacy_row_counts": { "expense-claims": 8, "payment-list": 0 },
+  "enums": {
+    "layer": ["E2E", "API", "Component"],
+    "severity": ["Blocker", "Critical", "Major", "Normal", "Minor", "Trivial"],
+    "priority": ["High", "Medium", "Low"],
+    "automation": ["Manual", "To be automated", "Automated"],
+    "behavior": ["Positive", "Negative"]
+  },
+  "manual_automation": "Manual",
+  "smoke_priority": "High",
+  "title": { "min": 10, "max": 255, "warn_above": 120 },
+  "smoke": { "min": 3, "cases_per_smoke_case": 8 },
+  "min_reason_length": { "obsolete": 15, "dropped": 15, "twin": 15, "not_written": 15 },
+  "forbidden": [
+    { "pattern": "\\bstage-[0-9]+\\b", "why": "environment id" },
+    { "pattern": "(?i)\\bqa-(admin|approver|employee)[0-9]*\\b", "why": "shared test account login" },
+    { "pattern": "(?i)\\b(worker|subagent|seed script)\\b", "why": "harness wording" }
+  ],
+  "disable_forbidden": []
+}

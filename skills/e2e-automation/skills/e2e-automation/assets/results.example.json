@@ -1,0 +1,24 @@
+[
+  { "case": "EC-01.1", "outcome": "passed", "step": "", "error": "" },
+  {
+    "case": "EC-01.2",
+    "outcome": "env",
+    "step": "And she opens \"Submit claim\" from the menu of the mobile companion client",
+    "error": "[ENV] companion client of run-4711-b did not answer on 10.0.4.17:8443 within 30s"
+  },
+  {
+    "case": "EC-02.1",
+    "outcome": "failed",
+    "step": "Then the form shows the message \"Attach a receipt to submit this claim\"",
+    "error": "Error: expected the alert to have text \"Attach a receipt to submit this claim\", received \"Claim saved\"\n  > 42 |   check that the alert shows the message\n       |                       ^",
+    "locator": "role=alert"
+  },
+  {
+    "case": "EC-03.1",
+    "outcome": "failed",
+    "step": "And the payment list shows the claim with the amount \"84.50\"",
+    "error": "Error: expected a payment list row with \"84.50\", found none (waited 5000ms)\n    at /home/ci/agent/run-4711/tests/approve-claim.test:58:5",
+    "locator": "test id payment-list-row"
+  },
+  { "case": "EC-03.2", "outcome": "skipped", "step": "", "error": "manual case: not run by the pipeline" }
+]
