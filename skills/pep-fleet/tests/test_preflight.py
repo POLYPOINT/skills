@@ -293,6 +293,28 @@ class PreflightTest(FleetCase):
                                           "sent", False))
         self.assertEqual(self.starts(), [])
 
+    def test_a_commit_without_the_preflight_script_made_while_the_branch_is_bundled_needs_no_pass_and_sends_nothing(
+            self):
+        """The check holds for the commit the bundle carries, not only for the tip read before it."""
+        self.commit("first")
+        listed, later = pepfleet.github_heads, []
+
+        def heads(*args):
+            remote = listed(*args)
+            # another session commits the script's removal while ls-remote runs
+            self.box.git("rm", "-q", "_ci/preflight.sh", cwd=self.worktree)
+            self.box.git("commit", "-q", "-m", "no pre-flight", cwd=self.worktree)
+            later.append(self.box.git("rev-parse", "HEAD", cwd=self.worktree))
+            return remote
+
+        with mock.patch.object(pepfleet, "github_heads", heads):
+            text, failed = self.preflight(timeout=30)
+        [second] = later
+        self.assertEqual((text, failed), (f"{self.branch} at {second} has no _ci/preflight.sh, as an orphan tooling/7 "
+                                          "has none: its push needs no pass, so no pre-flight runs and nothing was "
+                                          "sent", False))
+        self.assertEqual((self.starts(), self.broker.preflights), ([], []))
+
     def test_the_arguments_are_checked(self):
         sha = "sha is a full commit id, 40 or 64 lower-case hex digits, as fleet_preflight's answer names it"
         timeout = "timeout is a whole number of seconds, 1 or more"

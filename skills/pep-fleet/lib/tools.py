@@ -1233,10 +1233,12 @@ class Fleet:
         if sha is None:
             ref = f"refs/heads/{branch}"
             sha = pepfleet.git_at(directory, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
-            if pepfleet.git_at(directory, "cat-file", "-e", f"{sha}:_ci/preflight.sh", check=False).returncode:
+            record = None
+            if has_preflight_script(directory, sha):
+                sha, record = self._start_preflight(directory, issue, ref, sha, base)
+            if record is None:
                 return (f"{branch} at {sha} has no _ci/preflight.sh, as an orphan tooling/{issue} has none: its push "
                         "needs no pass, so no pre-flight runs and nothing was sent"), False
-            sha, record = self._start_preflight(directory, issue, ref, sha, base)
             lines.append(f"sent {branch} at {sha}: the run checks that commit, not the working tree")
         else:
             try:
@@ -1264,15 +1266,20 @@ class Fleet:
         return "\n".join([*lines, *text]), failed
 
     def _start_preflight(self, directory: str, issue: int, ref: str, sha: str, base: str | None) -> tuple:
-        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts."""
+        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts; (sha, None),
+        nothing sent, when that tip is a later commit than the caller's sha and has no _ci/preflight.sh."""
         repository = self.store.get("github").get("repository")
         if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
             raise FleetError(f"the broker's token names no repository: {repository!r}")
         exclude, _ = pepfleet.bundle_exclusions(ref, sha, pepfleet.github_heads(issue, repository, directory),
                                                 directory)
         bundle = pepfleet.make_bundle(ref, exclude, directory)
-        # The bundle holds the branch as git found it then, past the caller's sha when a commit came in between.
-        sha = pepfleet.bundle_tip(bundle, ref) or sha
+        # The bundle holds the branch as git found it then, past the caller's sha when a commit came in between,
+        # which needs no pass either without _ci/preflight.sh.
+        tip = pepfleet.bundle_tip(bundle, ref) or sha
+        if tip != sha and not has_preflight_script(directory, tip):
+            return tip, None
+        sha = tip
         try:
             record = pepfleet.request("POST", f"/v1/donor/claims/{issue}/preflight", {"base": base}, body=bundle,
                                       content_type="application/octet-stream", timeout=PREFLIGHT_START_SECONDS)
@@ -1392,6 +1399,11 @@ def claim_branch(directory: str) -> tuple:
                          f"{tooling}: the broker runs the pre-flight of the claim's branch or of {tooling} only")
     base = record.get("base_branch")
     return issue, current, base if isinstance(base, str) and base else None
+
+
+def has_preflight_script(directory: str, sha: str) -> bool:
+    """Whether the commit's tree has _ci/preflight.sh: a commit without it needs no pass."""
+    return not pepfleet.git_at(directory, "cat-file", "-e", f"{sha}:_ci/preflight.sh", check=False).returncode
 
 
 def read_preflight(issue: int, sha: str) -> dict:
