@@ -151,12 +151,13 @@ TOOLS = [
          "timeout": {"type": "integer", "minimum": 1,
                      "description": f"Seconds to wait at most: {WAIT_SECONDS} by default, {WAIT_CAP} at most."}}}},
     {"name": "fleet_preflight",
-     "description": "In a session started in a claim's worktree, with HEAD on the claim's branch: send the branch to "
-                    "the broker, which runs the checkout's pre-flight of its tip on the claim's base branch on a "
-                    "machine of its own, and wait for the run's end; with sha, read the run of that commit again "
-                    "instead. Answers the commit and the base, and passed with the pass record's line, failed or "
-                    "error with the last lines of the run's log, or still running with how to read it again. The "
-                    "run checks the commit, not the working tree.",
+     "description": "In a session started in a claim's worktree, with HEAD on the claim's branch or on tooling/<n>: "
+                    "send the branch to the broker, which runs the checkout's pre-flight of its tip on the claim's "
+                    "base branch on a machine of its own, and wait for the run's end; with sha, read the run of that "
+                    "commit again instead. Answers the commit and the base, and passed with the pass record's line, "
+                    "failed or error with the last lines of the run's log, or still running with how to read it "
+                    "again. A tip without _ci/preflight.sh, as an orphan tooling/<n>'s, needs no pass, and nothing is "
+                    "sent. The run checks the commit, not the working tree.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "sha": {"type": "string", "pattern": f"^({pepfleet.SHA.pattern})$",
                  "description": "The full id of a commit whose run to read again instead of starting one, as the "
@@ -960,7 +961,8 @@ class Fleet:
         made["worktree"] = worktree
         git(checkout, "config", "extensions.worktreeConfig", "true")
         git(worktree, "config", "--worktree", "remote.origin.pushurl", f"pepfleet::{issue}")
-        # The broker pushes the claim's branch only, so a global push.followTags would fail every push on a tag.
+        # The broker pushes the claim's branch and tooling/<n> only, so a global push.followTags would fail every
+        # push on a tag.
         git(worktree, "config", "--worktree", "push.followTags", "false")
         # git-lfs's pre-push hook uploads to lfs.pushurl, ahead of lfs.url and origin's URL, through that URL's
         # standalone agent, which sends nothing: git-remote-pepfleet carries the objects to the broker. The .invalid
@@ -1217,9 +1219,10 @@ class Fleet:
     # --- fleet_preflight ---------------------------------------------------------------------------------------
 
     def preflight(self, sha: str | None, timeout: int | None) -> tuple:
-        """Without sha, send the claim's branch, which starts the broker's run of its tip or gets the run it holds of
-        that commit; with sha, read the run of that commit. Then read the run again until it ends or the timeout
-        passes. The claim's worktree is the MCP server's directory. Runs beside the other tools, as fleet_wait does."""
+        """Without sha, send the branch HEAD is on, the claim's or tooling/<n>, which starts the broker's run of its
+        tip or gets the run it holds of that commit; with sha, read the run of that commit. Then read the run again
+        until it ends or the timeout passes. The claim's worktree is the MCP server's directory. Runs beside the other
+        tools, as fleet_wait does."""
         seconds, lines = _bounded(timeout)
         deadline = time.monotonic() + seconds
         try:
@@ -1228,7 +1231,14 @@ class Fleet:
             raise FleetError(f"no working directory: {error}") from None
         issue, branch, base = claim_branch(directory)
         if sha is None:
-            sha, record = self._start_preflight(directory, issue, branch, base)
+            ref = f"refs/heads/{branch}"
+            sha = pepfleet.git_at(directory, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+            record = None
+            if has_preflight_script(directory, sha):
+                sha, record = self._start_preflight(directory, issue, ref, sha, base)
+            if record is None:
+                return (f"{branch} at {sha} has no _ci/preflight.sh, as an orphan tooling/{issue} has none: its push "
+                        "needs no pass, so no pre-flight runs and nothing was sent"), False
             lines.append(f"sent {branch} at {sha}: the run checks that commit, not the working tree")
         else:
             try:
@@ -1255,18 +1265,21 @@ class Fleet:
         text, failed = preflight_answer(issue, sha, base, record, seconds, unread)
         return "\n".join([*lines, *text]), failed
 
-    def _start_preflight(self, directory: str, issue: int, branch: str, base: str | None) -> tuple:
-        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts."""
-        ref = f"refs/heads/{branch}"
-        sha = pepfleet.git_at(directory, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+    def _start_preflight(self, directory: str, issue: int, ref: str, sha: str, base: str | None) -> tuple:
+        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts; (sha, None),
+        nothing sent, when that tip is a later commit than the caller's sha and has no _ci/preflight.sh."""
         repository = self.store.get("github").get("repository")
         if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
             raise FleetError(f"the broker's token names no repository: {repository!r}")
         exclude, _ = pepfleet.bundle_exclusions(ref, sha, pepfleet.github_heads(issue, repository, directory),
                                                 directory)
         bundle = pepfleet.make_bundle(ref, exclude, directory)
-        # The bundle holds the branch as git found it then, past the sha read above when a commit came in between.
-        sha = pepfleet.bundle_tip(bundle, ref) or sha
+        # The bundle holds the branch as git found it then, past the caller's sha when a commit came in between,
+        # which needs no pass either without _ci/preflight.sh.
+        tip = pepfleet.bundle_tip(bundle, ref) or sha
+        if tip != sha and not has_preflight_script(directory, tip):
+            return tip, None
+        sha = tip
         try:
             record = pepfleet.request("POST", f"/v1/donor/claims/{issue}/preflight", {"base": base}, body=bundle,
                                       content_type="application/octet-stream", timeout=PREFLIGHT_START_SECONDS)
@@ -1369,8 +1382,8 @@ def remove_worktree_of(record: dict) -> str:
 
 
 def claim_branch(directory: str) -> tuple:
-    """(issue, branch, base branch or None) of the claim whose worktree holds the directory, while HEAD there is on
-    the claim's branch. FleetError anywhere else."""
+    """(issue, the branch HEAD is on, base branch or None) of the claim whose worktree holds the directory, while that
+    branch is the claim's or tooling/<n>. FleetError anywhere else."""
     try:
         issue = pepfleet.claim_at(directory)
     except OSError as error:
@@ -1379,13 +1392,18 @@ def claim_branch(directory: str) -> tuple:
     if record is None:
         raise FleetError(f"{directory} is in no worktree of a claim this machine holds: run fleet_preflight in a "
                          "Claude Code session started in the claim's worktree")
-    branch, current = record.get("branch"), branch_of(Path(directory))
-    if not isinstance(branch, str) or not branch or current != branch:
+    branch, current, tooling = record.get("branch"), branch_of(Path(directory)), f"tooling/{issue}"
+    if current != tooling and (not isinstance(branch, str) or not branch or current != branch):
         on = f"on {current}" if current else "on a detached HEAD"
-        raise FleetError(f"{directory} is {on}, not on {branch}, the branch of the claim on #{issue}: the broker "
-                         "runs the pre-flight of the claim's branch only")
+        raise FleetError(f"{directory} is {on}, not on {branch}, the branch of the claim on #{issue}, or on "
+                         f"{tooling}: the broker runs the pre-flight of the claim's branch or of {tooling} only")
     base = record.get("base_branch")
-    return issue, branch, base if isinstance(base, str) and base else None
+    return issue, current, base if isinstance(base, str) and base else None
+
+
+def has_preflight_script(directory: str, sha: str) -> bool:
+    """Whether the commit's tree has _ci/preflight.sh: a commit without it needs no pass."""
+    return not pepfleet.git_at(directory, "cat-file", "-e", f"{sha}:_ci/preflight.sh", check=False).returncode
 
 
 def read_preflight(issue: int, sha: str) -> dict:
