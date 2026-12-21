@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""git remote helper for push URLs `pepfleet::<n>`: pushes the branch of claim <n>, or its tooling/<n>, through the
-broker.
+"""git remote helper for push URLs `pepfleet::<n>`: pushes claim <n>'s branch or its tooling/<n> through the broker.
 
 fleet_take_task sets a task worktree's push URL to pepfleet::<n>, so `git push origin <n>-<slug>` and
 `git push origin tooling/<n>` run this helper with the address <n>. It speaks git's remote-helper protocol with the

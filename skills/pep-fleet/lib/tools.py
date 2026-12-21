@@ -1233,7 +1233,6 @@ class Fleet:
         if sha is None:
             ref = f"refs/heads/{branch}"
             sha = pepfleet.git_at(directory, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
-            # A tree without _ci/preflight.sh has no pre-flight to run, and its push needs no pass.
             if pepfleet.git_at(directory, "cat-file", "-e", f"{sha}:_ci/preflight.sh", check=False).returncode:
                 return (f"{branch} at {sha} has no _ci/preflight.sh, as an orphan tooling/{issue} has none: its push "
                         "needs no pass, so no pre-flight runs and nothing was sent"), False
@@ -1265,15 +1264,14 @@ class Fleet:
         return "\n".join([*lines, *text]), failed
 
     def _start_preflight(self, directory: str, issue: int, ref: str, sha: str, base: str | None) -> tuple:
-        """(sha, record) of the broker's run of the branch's tip, read as sha, which the bundle of the branch
-        starts."""
+        """(sha, record) of the broker's run of the branch's tip, which the bundle of the branch starts."""
         repository = self.store.get("github").get("repository")
         if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
             raise FleetError(f"the broker's token names no repository: {repository!r}")
         exclude, _ = pepfleet.bundle_exclusions(ref, sha, pepfleet.github_heads(issue, repository, directory),
                                                 directory)
         bundle = pepfleet.make_bundle(ref, exclude, directory)
-        # The bundle holds the branch as git found it then, past the sha read above when a commit came in between.
+        # The bundle holds the branch as git found it then, past the caller's sha when a commit came in between.
         sha = pepfleet.bundle_tip(bundle, ref) or sha
         try:
             record = pepfleet.request("POST", f"/v1/donor/claims/{issue}/preflight", {"base": base}, body=bundle,
@@ -1377,8 +1375,8 @@ def remove_worktree_of(record: dict) -> str:
 
 
 def claim_branch(directory: str) -> tuple:
-    """(issue, branch, base branch or None) of the claim whose worktree holds the directory, while HEAD there is on
-    the claim's branch or on tooling/<n>, the branch HEAD is on. FleetError anywhere else."""
+    """(issue, the branch HEAD is on, base branch or None) of the claim whose worktree holds the directory, while that
+    branch is the claim's or tooling/<n>. FleetError anywhere else."""
     try:
         issue = pepfleet.claim_at(directory)
     except OSError as error:
