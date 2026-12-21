@@ -365,6 +365,14 @@ def claim_head(issue: int, answer: dict, renewed: bool) -> str:
             f"{claimed_from(answer) or 'a machine not known'}")
 
 
+def other_session(answer: dict, this_machine: bool) -> str:
+    """The session besides this take's that may be at work on a renewed claim: another on this machine where
+    this_machine says the answer names it, else one on the machine the answer names."""
+    if this_machine:
+        return "another session on this machine"
+    return f"a session on {claimed_from(answer) or 'another machine'}"
+
+
 def renewal_line(issue: int, answer: dict, record: dict | None, first: int | None, this_machine: bool) -> str:
     """The line on who took the claim a take renewed: a take on this machine, whose record of the window is record,
     and unless that take opened the window, another session too; else, where the broker answered the first attempt
@@ -373,19 +381,13 @@ def renewal_line(issue: int, answer: dict, record: dict | None, first: int | Non
     if record is not None:
         taken = record.get("taken_at")
         worktree = record.get("worktree")
-        if opened_here(record):
-            other = ""
-        elif this_machine:
-            other = (", and the claim is this machine's, but with no note here that the earlier take opened it, "
-                     f"another session on this machine may be at work on #{issue}; a fleet_release here ends that "
-                     "session's claim too")
-        else:
-            other = (", but this machine has no note that it opened the claim, so a session on "
-                     f"{claimed_from(answer) or 'another machine'} may be at work on #{issue}; a fleet_release here "
-                     "ends that session's claim too")
         return (f"claim: a session on this machine took #{issue} before" +
                 (f", at {taken}" if isinstance(taken, str) else "") +
-                (f", with the worktree {worktree}" if isinstance(worktree, str) else "") + other)
+                (f", with the worktree {worktree}" if isinstance(worktree, str) else "") +
+                ("" if opened_here(record) else
+                 (", and the claim is this machine's" if this_machine else "") +
+                 f", but this machine has no note that it opened the claim, so {other_session(answer, this_machine)} "
+                 f"may be at work on #{issue}; a fleet_release here ends that session's claim too"))
     if first is not None and this_machine:
         return (f"claim: the broker answered HTTP {first} first and then had #{issue} as this machine's claim: the "
                 "first attempt may have made it, or another session on this machine holds it, and this take cannot "
@@ -917,16 +919,13 @@ class Fleet:
             why = str(error) if isinstance(error, FleetError) else f"{type(error).__name__}: {error}"
             left = f" The worktree {made['worktree']} stays." if "worktree" in made else ""
             if renewed:
+                other = other_session(claimed, this_machine)
                 if here and opened:
                     since = "it was yours before"
-                elif here and this_machine:
-                    since = ("it was yours before and is this machine's, but with no note here that the earlier take "
-                             "opened it, another session on this machine may be at work on it, whose claim a "
-                             "fleet_release here ends too")
                 elif here:
-                    since = ("it was yours before, but this machine has no note that it opened it, so a session on "
-                             f"{claimed_from(claimed) or 'another machine'} may be at work on it, whose claim a "
-                             "fleet_release here ends too")
+                    since = ("it was yours before" + (" and is this machine's" if this_machine else "") +
+                             f", but this machine has no note that it opened it, so {other} may be at work on it, "
+                             "whose claim a fleet_release here ends too")
                 elif retried and this_machine:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as this machine's claim: "
                              "the first attempt may have made it, or another session on this machine holds it, whose "
@@ -935,12 +934,9 @@ class Fleet:
                     since = (f"the broker answered HTTP {statuses[0]} first and then had it as yours: the first "
                              "attempt may have made it, or a session elsewhere holds it, whose claim a fleet_release "
                              "here ends too")
-                elif this_machine:
-                    since = ("it was this machine's before, and with no record of it here another session on this "
-                             "machine may be at work on it, whose claim a fleet_release here ends too")
                 else:
-                    since = ("it was yours before, and with no record of it here a session on "
-                             f"{claimed_from(claimed) or 'another machine'} may be at work on it, whose claim a "
+                    since = (("it was this machine's before" if this_machine else "it was yours before") +
+                             f", and with no record of it here {other} may be at work on it, whose claim a "
                              "fleet_release here ends too")
                 raise FleetError(f"renewed your claim on #{issue}, then failed: {why}. The claim stays, as {since}; "
                                  f"take it again, or run fleet_release with issue {issue}.{left}") from None

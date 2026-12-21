@@ -1553,8 +1553,8 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(self.lines(text)[:2], [
             f"already claimed #7 by this login since {claimed_at}, from mac-one: {self.title}",
             f"claim: a session on this machine took #7 before, at {record['taken_at']}, with the worktree "
-            f"{record['worktree']}, and the claim is this machine's, but with no note here that the earlier take "
-            "opened it, another session on this machine may be at work on #7; a fleet_release here ends that "
+            f"{record['worktree']}, and the claim is this machine's, but this machine has no note that it opened the "
+            "claim, so another session on this machine may be at work on #7; a fleet_release here ends that "
             "session's claim too"])
 
     def test_a_retried_take_the_broker_renewed_from_this_machine_says_the_claim_is_this_machines(self):
@@ -1644,8 +1644,8 @@ class TakeTaskTest(FleetCase):
         self.taken_elsewhere("mac-one")
         self.assertFalse(self.take(issue=7)[1])
         self.broker.bases[7] = "feature/gone"
-        self.assert_claim_stays("it was yours before and is this machine's, but with no note here that the earlier "
-                                "take opened it, another session on this machine may be at work on it, whose claim a "
+        self.assert_claim_stays("it was yours before and is this machine's, but this machine has no note that it "
+                                "opened it, so another session on this machine may be at work on it, whose claim a "
                                 "fleet_release here ends too")
 
     def test_a_failure_after_a_retried_take_renewed_a_claim_from_this_machine_names_another_session_here(self):
