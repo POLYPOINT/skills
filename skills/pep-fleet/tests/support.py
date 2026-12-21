@@ -229,9 +229,12 @@ class Sandbox:
         except FileNotFoundError:
             return []
 
-    def tailscale(self, login: str = LOGIN, backend: str = "Running", peers: dict | None = None) -> None:
-        status = {"BackendState": backend, "Self": {"UserID": 7, "Online": True},
-                  "User": {"7": {"ID": 7, "LoginName": login}}, "Peer": peers or {}}
+    def tailscale(self, login: str = LOGIN, backend: str = "Running", peers: dict | None = None,
+                  dns_name: str | None = None) -> None:
+        """The status the fake tailscale prints; dns_name is this machine's MagicDNS name, none by default."""
+        own = {"UserID": 7, "Online": True, **({"DNSName": dns_name} if dns_name else {})}
+        status = {"BackendState": backend, "Self": own, "User": {"7": {"ID": 7, "LoginName": login}},
+                  "Peer": peers or {}}
         (self.root / "tailscale.json").write_text(json.dumps(status))
 
     def docker_up(self) -> None:
