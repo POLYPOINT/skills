@@ -581,7 +581,7 @@ def is_clone_of(origin: str, repository: str) -> bool:
     return bare(origin.strip()) == bare(repository_url(repository))
 
 
-# --- a bundle of a claim's branch, as a push and a pre-flight send it ---------------------------------------------
+# --- a bundle of a claim's branch or its tooling/<n>, as a push and a pre-flight send it ------------------------
 
 def git_at(cwd: str | None, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     """git in cwd, or in this process's directory for None, as git runs a remote helper with GIT_DIR set."""
@@ -592,11 +592,13 @@ def git_at(cwd: str | None, *args: str, check: bool = True) -> subprocess.Comple
 
 
 def github_heads(issue: int, repository: str, cwd: str | None = None) -> dict:
-    """GitHub's main and the issue's branches, {ref: sha}, listed with the broker's read token."""
+    """GitHub's main, the issue's branches <n>-* and its tooling/<n>, {ref: sha}, listed with the broker's read
+    token."""
     url = repository_url(repository)
     base = git_base()
     listed = git_at(cwd, "-c", f"credential.{base}.helper=", "-c", f"credential.{base}.helper=pepfleet",
-                    "ls-remote", "--heads", url, "refs/heads/main", f"refs/heads/{issue}-*")
+                    "ls-remote", "--heads", url, "refs/heads/main", f"refs/heads/{issue}-*",
+                    f"refs/heads/tooling/{issue}")
     remote = {}
     for line in listed.stdout.splitlines():
         sha, _, ref = line.partition("\t")

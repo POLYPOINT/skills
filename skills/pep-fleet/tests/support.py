@@ -327,6 +327,8 @@ USAGE_FIELDS = {"claimed_at", "sessions", "first_message_at", "last_message_at",
 MODEL_FIELDS = {"input", "output", "cache_read", "cache_write_5m", "cache_write_1h"}
 # The broker's usageModel.
 MODEL = re.compile(r"claude-[a-z0-9][a-z0-9.-]{0,56}")
+# The slug of a claim's branch refs/heads/<n>-<slug>, as the broker's claimBranch takes it.
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def load_script(path: Path):
@@ -358,9 +360,9 @@ class FakeBroker:
     donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
     before it answers as itself again; with land, each of those requests acts before its failure answer. A kind=ado
     token comes for a live claim's issue, as from lend-broker; with ado False, as from a broker without Azure DevOps
-    tokens, only kind=github does. A pre-flight's start takes a bundle of the claim's branch, and each read of its run
-    moves the run on to the next of run_states, the last one held; a failed run's or an error's record holds
-    run_tail."""
+    tokens, only kind=github does. A push and a pre-flight's start take a bundle of one ref, the claim's branch or
+    its tooling/<n>, as the broker's bundleHead does. Each read of a run moves it on to the next of run_states, the
+    last one held; a failed run's or an error's record holds run_tail."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -603,8 +605,9 @@ class FakeBroker:
         record = {"issue": issue, "lease": lease, "heads": heads, "prerequisites": prerequisites,
                   "content_type": content_type.split(";")[0], "lfs": lfs}
         self.pushes.append(record)
-        if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{issue}-"):
-            return 422, {"error": "the bundle holds one ref, the claim's branch"}
+        refused = one_ref(heads, issue)
+        if refused:
+            return 422, {"error": refused}
         sha, ref = heads[0]
         with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as stream:
             stream.write(body)
@@ -641,8 +644,9 @@ class FakeBroker:
         base = query.get("base") or self.bases.get(n, "main")
         heads, prerequisites = bundle_header(body)
         self.preflights.append({"heads": heads, "prerequisites": prerequisites})
-        if len(heads) != 1 or not heads[0][1].startswith(f"refs/heads/{n}-"):
-            return 422, {"error": "the bundle holds one ref, the claim's branch"}
+        refused = one_ref(heads, n)
+        if refused:
+            return 422, {"error": refused}
         with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as stream:
             stream.write(body)
         try:
@@ -683,6 +687,19 @@ class FakeBroker:
     def shown(record: dict) -> dict:
         """The record as the broker answers it."""
         return {key: value for key, value in record.items() if key != "states"}
+
+
+def one_ref(heads: list, n: int) -> str | None:
+    """Why the broker refuses a bundle of these heads for claim n, None when it takes it: one ref,
+    refs/heads/<n>-<slug> or refs/heads/tooling/<n>."""
+    if len(heads) != 1:
+        return (f"the bundle carries {len(heads)} refs: it must carry one, refs/heads/{n}-<slug> or "
+                f"refs/heads/tooling/{n}")
+    ref, prefix = heads[0][1], f"refs/heads/{n}-"
+    slug = ref[len(prefix):] if ref.startswith(prefix) else ""
+    if ref != f"refs/heads/tooling/{n}" and not (SLUG.fullmatch(slug) and len(slug) <= 100):
+        return f"the bundle's ref is {ref}: it must be refs/heads/{n}-<slug> or refs/heads/tooling/{n}"
+    return None
 
 
 def bundle_header(body: bytes) -> tuple:

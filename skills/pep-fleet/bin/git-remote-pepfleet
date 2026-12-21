@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""git remote helper for push URLs `pepfleet::<n>`: pushes the branch of claim <n> through the broker.
+"""git remote helper for push URLs `pepfleet::<n>`: pushes the branch of claim <n>, or its tooling/<n>, through the
+broker.
 
-fleet_take_task sets a task worktree's push URL to pepfleet::<n>, so `git push origin <n>-<slug>` runs this helper
-with the address <n>. It speaks git's remote-helper protocol with the capabilities `push` and `option`:
+fleet_take_task sets a task worktree's push URL to pepfleet::<n>, so `git push origin <n>-<slug>` and
+`git push origin tooling/<n>` run this helper with the address <n>. It speaks git's remote-helper protocol with the
+capabilities `push` and `option`:
 
-- `list for-push` lists GitHub's main and the issue's branches with the broker's read token, through ls-remote and
-  the pepfleet credential helper. git checks fast-forwards and leases against this list.
-- `push <src>:<dst>` takes refs/heads/<n>-<slug> only, pushed as itself or from a source at its tip, such as HEAD.
-  The helper bundles that one ref without what GitHub has (its tip of the branch and main) and POSTs the bundle to
-  the broker, which pushes it with the fleet App. `option cas <ref>:<sha>`, from --force-with-lease, becomes the
-  broker's lease, which a force needs.
+- `list for-push` lists GitHub's main, the issue's branches and its tooling/<n> with the broker's read token,
+  through ls-remote and the pepfleet credential helper. git checks fast-forwards and leases against this list.
+- `push <src>:<dst>` takes refs/heads/<n>-<slug> and refs/heads/tooling/<n> only, each pushed as itself or from a
+  source at its tip, such as HEAD. The helper bundles that one ref without what GitHub has (its tip of the branch
+  and main) and POSTs the bundle to the broker, which pushes it with the fleet App. `option cas <ref>:<sha>`, from
+  --force-with-lease, becomes the broker's lease, which a force needs.
 - A bundle carries an LFS file's pointer, not its object. When the bundled commits add pointers whose objects are in
   the local LFS store, the POST is multipart/form-data instead: the part "bundle", then one part "lfs" per object,
   its filename the oid. The broker uploads the objects GitHub lacks before it pushes. An object not present locally
@@ -61,7 +63,8 @@ class Helper:
 
     def option(self, name: str, value: str) -> str:
         if name == "cas":
-            # git C-quotes the value only when the ref holds bytes SLUG refuses: a branch this helper pushes has none.
+            # git C-quotes the value only when the ref holds a quote, a backslash, a control or a non-ASCII byte: a
+            # branch this helper pushes has none.
             ref, _, sha = value.rpartition(":")
             if not ref:
                 return "error cas takes <ref>:<sha>"
@@ -75,7 +78,7 @@ class Helper:
         return "unsupported"
 
     def list_remote(self) -> dict:
-        """GitHub's main and the issue's branches, {ref: sha}."""
+        """GitHub's main, the issue's branches and its tooling/<n>, {ref: sha}."""
         return pepfleet.github_heads(self.issue, pepfleet.ask_token("github")["repository"])
 
     def push(self, spec: str) -> str:
@@ -87,15 +90,15 @@ class Helper:
             return f"error {target} {' '.join(str(error).split())}"
 
     def _push(self, source: str, target: str) -> None:
-        prefix = f"refs/heads/{self.issue}-"
+        prefix, tooling = f"refs/heads/{self.issue}-", f"refs/heads/tooling/{self.issue}"
         if not source:
             raise FleetError("the broker deletes no branch")
         if source != target and source.startswith("refs/"):
-            raise FleetError(f"push the branch as itself, {prefix}<slug>, not {source} to {target}")
+            raise FleetError(f"push the branch as itself, {prefix}<slug> or {tooling}, not {source} to {target}")
         slug = target[len(prefix):] if target.startswith(prefix) else None
-        if slug is None or not SLUG.fullmatch(slug) or len(slug) > 100:
-            raise FleetError(f"the broker pushes the claim's branch {prefix}<slug> only, the slug lower-case words "
-                             "joined by dashes")
+        if target != tooling and (slug is None or not SLUG.fullmatch(slug) or len(slug) > 100):
+            raise FleetError(f"the broker pushes the claim's branch {prefix}<slug>, the slug lower-case words joined "
+                             f"by dashes, or {tooling} only")
         sha = git("rev-parse", "--verify", "-q", f"{source}^{{commit}}").stdout.strip()
         if source != target:
             # git names the source as the command line did, HEAD for `git push origin HEAD:<ref>` and for a bare

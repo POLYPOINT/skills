@@ -1,4 +1,5 @@
-"""fleet_preflight: the broker runs the pre-flight of a claim's branch, and the tool waits for the run's end."""
+"""fleet_preflight: the broker runs the pre-flight of a claim's branch or its tooling/<n>, and the tool waits for the
+run's end."""
 
 import os
 import threading
@@ -13,7 +14,7 @@ from tests.test_mcp import Answers
 class PreflightTest(FleetCase):
     def setUp(self):
         super().setUp()
-        self.box.make_github()
+        self.box.make_github({"_ci/preflight.sh": "#!/bin/sh\n"})
         self.box.clone()
         self.box.fake("docker", "mise")
         text, failed = self.fleet.call("fleet_take_task", {"issue": 7})
@@ -239,8 +240,57 @@ class PreflightTest(FleetCase):
                 self.box.git("checkout", "-q", *switch, cwd=self.worktree)
                 text, failed = self.preflight()
                 self.assertEqual((text, failed), (f"{self.worktree} is {on}, not on {self.branch}, the branch of the "
-                                                  "claim on #7: the broker runs the pre-flight of the claim's branch "
-                                                  "only", True))
+                                                  "claim on #7, or on tooling/7: the broker runs the pre-flight of the "
+                                                  "claim's branch or of tooling/7 only", True))
+        self.assertEqual(self.starts(), [])
+
+    def test_mp_5976_a_head_on_tooling_n_sends_that_branchs_tip(self):
+        """MP-5976 A: with HEAD on tooling/7, cut from main, fleet_preflight sends that branch's tip."""
+        self.box.git("switch", "-q", "-c", "tooling/7", cwd=self.worktree)
+        sha = self.commit("a script")
+        text, failed = self.preflight(timeout=30)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines(), [
+            f"sent tooling/7 at {sha}: the run checks that commit, not the working tree",
+            f"#7: the pre-flight of {sha} on main passed at {self.broker.runs[sha]['finished_at']}",
+            f"pass record: {pass_line(sha, 'main')}"])
+        self.assertEqual(self.broker.preflights, [{"heads": [[sha, "refs/heads/tooling/7"]],
+                                                   "prerequisites": [self.main]}])
+
+    def test_mp_5976_a_head_on_another_issues_tooling_branch_is_refused_and_sends_nothing(self):
+        """MP-5976 A: with HEAD on tooling/8 or tooling/7-x in the worktree of the claim on 7, fleet_preflight refuses
+        and sends nothing."""
+        self.commit("first")
+        for branch in ("tooling/8", "tooling/7-x"):
+            with self.subTest(branch=branch):
+                self.box.git("switch", "-q", "-c", branch, cwd=self.worktree)
+                text, failed = self.preflight()
+                self.assertEqual((text, failed), (f"{self.worktree} is on {branch}, not on {self.branch}, the branch "
+                                                  "of the claim on #7, or on tooling/7: the broker runs the "
+                                                  "pre-flight of the claim's branch or of tooling/7 only", True))
+        self.assertEqual(self.starts(), [])
+
+    def test_an_orphan_tooling_n_without_the_preflight_script_needs_no_pass_and_sends_nothing(self):
+        self.box.git("switch", "-q", "--orphan", "tooling/7", cwd=self.worktree)
+        (self.worktree / "flush.sql").write_text("select 1 from dual;\n")
+        self.box.git("add", "flush.sql", cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", "the rerun's scripts", cwd=self.worktree)
+        sha = self.box.git("rev-parse", "HEAD", cwd=self.worktree)
+        text, failed = self.preflight()
+        self.assertEqual((text, failed), (f"tooling/7 at {sha} has no _ci/preflight.sh, as an orphan tooling/7 has "
+                                          "none: its push needs no pass, so no pre-flight runs and nothing was sent",
+                                          False))
+        self.assertEqual((self.starts(), self.broker.preflights), ([], []))
+
+    def test_a_claims_branch_without_the_preflight_script_needs_no_pass_and_sends_nothing(self):
+        """As the checkout's own pre-flight command does, the check holds for any tip, not only tooling/<n>'s."""
+        self.box.git("rm", "-q", "_ci/preflight.sh", cwd=self.worktree)
+        self.box.git("commit", "-q", "-m", "no pre-flight", cwd=self.worktree)
+        sha = self.box.git("rev-parse", "HEAD", cwd=self.worktree)
+        text, failed = self.preflight()
+        self.assertEqual((text, failed), (f"{self.branch} at {sha} has no _ci/preflight.sh, as an orphan tooling/7 "
+                                          "has none: its push needs no pass, so no pre-flight runs and nothing was "
+                                          "sent", False))
         self.assertEqual(self.starts(), [])
 
     def test_the_arguments_are_checked(self):
