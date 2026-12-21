@@ -1,8 +1,8 @@
 ---
 name: pep-fleet
-description: Use when a developer wants to take a PEP fleet task on their own Mac, set the Mac up for fleet tasks, have setup use their existing p2 or ansible checkouts instead of cloning them, check whether it is ready, claim the next free task, a named issue or the next task under a feature, list the claims it holds, wait until one stops, have the broker run the pre-flight of a claim's branch and read its result, or release one and remove its worktree. Says which pep-fleet MCP tool to call, fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait, fleet_preflight or fleet_release, and in which order.
+description: Use when a developer wants to take a PEP fleet task on their own Mac, set the Mac up for fleet tasks, have setup use their existing p2 or ansible checkouts instead of cloning them, check whether it is ready, claim the next free task, a named issue or the next task under a feature, list the claims it holds, wait until one stops, have the broker run the pre-flight of a claim's branch or its tooling/<n> and read its result, push a claim's tooling/<n> branch, or release one and remove its worktree. Says which pep-fleet MCP tool to call, fleet_setup, fleet_health, fleet_take_task, fleet_status, fleet_wait, fleet_preflight or fleet_release, and in which order.
 metadata:
-  version: '0.11.0'
+  version: '0.12.0'
 ---
 
 # pep-fleet
@@ -16,6 +16,8 @@ The pep-fleet MCP server does the work. Call its tools in this order, and relay 
 
 The task itself runs from the worktree, by the skills of the checkout it belongs to, not from this skill.
 
-In a session started in a claim's worktree, `fleet_preflight` has the broker run the checkout's pre-flight of the claim's branch and waits up to `timeout` (300 s by default, 600 s at most) for its end. HEAD must be on the claim's branch, and the run checks its commit, not uncommitted changes. Relay the answer: the pass with its record's line, or the failure with the last lines of the run's log. A run may take 90 minutes: when the answer says it goes on, call `fleet_preflight` again with the `sha` it names, which reads the run and waits again without starting one.
+In a session started in a claim's worktree, `fleet_preflight` has the broker run the checkout's pre-flight of the claim's branch, or of `tooling/<n>`, and waits up to `timeout` (300 s by default, 600 s at most) for its end. HEAD must be on the claim's branch or on `tooling/<n>`, and the run checks its commit, not uncommitted changes. A tip without `_ci/preflight.sh`, as an orphan `tooling/<n>`'s, needs no pass: the answer says so and nothing is sent. Relay the answer: the pass with its record's line, or the failure with the last lines of the run's log. A run may take 90 minutes: when the answer says it goes on, call `fleet_preflight` again with the `sha` it names, which reads the run and waits again without starting one.
+
+`tooling/<n>`, the issue's branch for the scripts and SQL a later attempt needs, is pushed from the claim's worktree with `git push origin tooling/<n>`, through the broker as the claim's branch is. Only that worktree has the push URL `pepfleet::<n>`: from a worktree made for the orphan, the push goes to GitHub with the read-only token and fails. Make the orphan in the claim's worktree, with `git switch --orphan tooling/<n>`, and switch back to the claim's branch after the push.
 
 For DeployMate tasks a session started in a claim's worktree has `DEPLOYMATE_BROKER_URL`, `DEPLOYMATE_ISSUE`, `DEPLOYMATE_SSH_KEY` and `DEPLOYMATE_SESSION` set, which put the checkout's `deploymate` CLI in broker mode; no other directory has them. The plugin's `deploymate` and `fleet-secret` shims run the tree's own `_fleet/deploymate/deploymate` and `_fleet/openbao/fleet-secret`. Besides the two health lines, the Mac needs `ssh`, a public IPv4 address the CLI can look up, and for `deploy` Java, zsh, jq and the Oracle JDBC driver in `~/.m2`; the plugin's README says more.
