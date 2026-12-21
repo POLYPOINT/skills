@@ -1513,6 +1513,151 @@ class TakeTaskTest(FleetCase):
         self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
         self.assertIn(7, self.broker.claims)
 
+    def on_the_tailnet_as(self, dns_name: str | None) -> None:
+        """This machine on the tailnet, under the MagicDNS name dns_name, or none."""
+        self.box.fake("tailscale")
+        self.box.tailscale(dns_name=dns_name)
+
+    def tailscale_calls(self) -> list:
+        return [call for call in self.box.calls() if call[0] == "tailscale"]
+
+    def assert_claim_stays(self, since: str) -> None:
+        """A take that renewed #7 and then failed, whose answer gives since as the reason the claim stays."""
+        text, failed = self.take(issue=7)
+        self.assertTrue(failed)
+        self.assertIn(f"renewed your claim on #7, then failed: origin has no branch feature/gone, the issue's base "
+                      f"branch. The claim stays, as {since}; take it again", text)
+        self.assertEqual(self.broker.seen("DELETE", "/v1/donor/claims/7"), [])
+        self.assertIn(7, self.broker.claims)
+
+    def test_a_renewal_without_a_record_of_a_claim_opened_from_this_machine_says_the_claim_is_this_machines(self):
+        self.on_the_tailnet_as("Mac-One.example.ts.net.")
+        claimed_at = self.taken_elsewhere("mac-one")  # as another session here leaves it, or a lost record
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-one: {self.title}",
+            "claim: #7 is this machine's claim, but this machine holds no record of it: another session here took "
+            "it, an earlier take here took it and then failed, or its record was lost; another session on this "
+            "machine may be at work on #7, and a fleet_release here ends that session's claim too"])
+        self.assertIn("Start Claude Code", text)
+
+    def test_a_renewal_with_a_record_noting_no_opening_of_a_claim_from_this_machine_says_it_is_this_machines(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        claimed_at = self.taken_elsewhere("mac-one")
+        self.assertFalse(self.take(issue=7)[1])  # a renewal, whose record notes no opening
+        record = pepfleet.read_claim(7)
+        self.assertNotIn("opened", record)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-one: {self.title}",
+            f"claim: a session on this machine took #7 before, at {record['taken_at']}, with the worktree "
+            f"{record['worktree']}, and the claim is this machine's, but with no note here that the earlier take "
+            "opened it, another session on this machine may be at work on #7; a fleet_release here ends that "
+            "session's claim too"])
+
+    def test_a_retried_take_the_broker_renewed_from_this_machine_says_the_claim_is_this_machines(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.claimed_from = "mac-one"
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {self.broker.windows[7][-1]}, from mac-one: {self.title}",
+            "claim: the broker answered HTTP 503 first and then had #7 as this machine's claim: the first attempt "
+            "may have made it, or another session on this machine holds it, and this take cannot tell which; a "
+            "fleet_release here ends such a session's claim too"])
+
+    def test_renewals_of_another_machines_claim_read_as_before_where_tailscale_names_this_machine(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        claimed_at = self.taken_elsewhere("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[1], self.elsewhere_line("mac-two"))
+        line = self.here_after_elsewhere_line("mac-two")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-two: {self.title}", line])
+
+    def test_a_retried_take_renewed_from_another_machine_reads_as_before_where_tailscale_names_this_machine(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.claimed_from = "mac-two"
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[1], (
+            "claim: the broker answered HTTP 503 first and then had #7 as yours: the first attempt may have made the "
+            "claim, or a session on another machine holds it, and this take cannot tell which; a fleet_release here "
+            "ends such a session's claim too"))
+
+    def test_a_renewal_whose_answer_names_no_machine_reads_as_before_and_runs_no_tailscale(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.broker.omit = {"claimed_from"}
+        self.assert_machine_not_known()
+        self.assertEqual(self.tailscale_calls(), [])
+
+    def test_a_new_claim_and_a_renewal_of_a_claim_this_machine_opened_run_no_tailscale(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.broker.claimed_from = "mac-one"
+        self.assertFalse(self.take(issue=7)[1])
+        record = pepfleet.read_claim(7)
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[1], f"claim: a session on this machine took #7 before, at "
+                                              f"{record['taken_at']}, with the worktree {record['worktree']}")
+        self.assertEqual(self.tailscale_calls(), [])
+
+    def test_a_renewal_from_this_machine_reads_as_before_where_tailscale_status_names_no_dns_name(self):
+        self.on_the_tailnet_as(None)
+        claimed_at = self.taken_elsewhere("mac-one")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-one: {self.title}",
+            self.elsewhere_line("mac-one")])
+        self.assertEqual(len(self.tailscale_calls()), 1)
+
+    def test_a_renewal_from_this_machine_reads_as_before_where_tailscale_status_fails(self):
+        self.box.fake("tailscale")  # with no status to print, it fails as with tailscaled down
+        claimed_at = self.taken_elsewhere("mac-one")
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(self.lines(text)[:2], [
+            f"already claimed #7 by this login since {claimed_at}, from mac-one: {self.title}",
+            self.elsewhere_line("mac-one")])
+        self.assertEqual(len(self.tailscale_calls()), 1)
+        self.assertIn("Start Claude Code", text)
+
+    def test_a_failure_after_renewing_a_claim_from_this_machine_without_a_record_names_another_session_here(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.taken_elsewhere("mac-one")
+        self.broker.bases[7] = "feature/gone"
+        self.assert_claim_stays("it was this machine's before, and with no record of it here another session on "
+                                "this machine may be at work on it, whose claim a fleet_release here ends too")
+
+    def test_a_failure_after_renewing_a_claim_from_this_machine_whose_record_notes_no_opening_names_another_one(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.taken_elsewhere("mac-one")
+        self.assertFalse(self.take(issue=7)[1])
+        self.broker.bases[7] = "feature/gone"
+        self.assert_claim_stays("it was yours before and is this machine's, but with no note here that the earlier "
+                                "take opened it, another session on this machine may be at work on it, whose claim a "
+                                "fleet_release here ends too")
+
+    def test_a_failure_after_a_retried_take_renewed_a_claim_from_this_machine_names_another_session_here(self):
+        self.on_the_tailnet_as("mac-one.example.ts.net.")
+        self.broker.fail[("POST", "/v1/donor/claims/7")] = [503]
+        self.broker.land = True
+        self.broker.claimed_from = "mac-one"
+        self.broker.bases[7] = "feature/gone"
+        self.assert_claim_stays("the broker answered HTTP 503 first and then had it as this machine's claim: the "
+                                "first attempt may have made it, or another session on this machine holds it, whose "
+                                "claim a fleet_release here ends too")
+
     def test_an_issue_and_a_feature_together_are_refused(self):
         text, failed = self.take(issue=7, feature=900)
         self.assertEqual((text, failed), ("name an issue or a feature, not both", True))

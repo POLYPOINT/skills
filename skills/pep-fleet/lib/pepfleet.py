@@ -380,6 +380,15 @@ def tailnet_login(status: dict) -> str | None:
     return login if isinstance(login, str) and login else None
 
 
+def machine_label(status: dict) -> str | None:
+    """This machine's name on the tailnet as the broker names a machine, the first label of its MagicDNS name, in
+    lower case: "mac-one" for "Mac-One.example.ts.net.". None where the status names no MagicDNS name."""
+    own = status.get("Self")
+    name = own.get("DNSName") if isinstance(own, dict) else None
+    label = name.split(".", 1)[0].lower() if isinstance(name, str) else ""
+    return label or None
+
+
 def tagged_peers(status: dict, tag: str) -> list:
     """(host name, IPv4 address) of each peer of a tailscale status that is online and carries the tag."""
     found = []
