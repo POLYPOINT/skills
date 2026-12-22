@@ -1,0 +1,12 @@
+# Step manifest of the one provisioning entry point (lives in seed-catalogue/). One row per step, in run order. The Builder maintains it; the entry point reads it. Tab-separated. The rows are invented examples.
+# kind: script | call | wait | check | gap      where: template | clone-env | clone-stage | local      profiles: all, or names separated by commas
+# after: step ids that must have finished      gap: id in the gap register (kind gap only)      blocks: file listing the cases that a skipped gap blocks
+id	kind	where	profiles	run	after	budget_min	gap	blocks	what
+T01	check	template	all	scripts/01-ready.sh --check	-	5	-	-	Readiness: services registered, health up, jobs healthy, version as expected
+T02	script	template	all	scripts/10-repairs.sh	T01	10	-	-	Repairs every new environment needs (idempotent)
+T09	script	template	all	scripts/40-gen-cast.sh cast.tsv	T02	30	-	-	Cast persons with calendars, free days and scoped rights
+T10	check	template	all	scripts/45-calendar-proof.sh	T09	2	-	-	First seeded day equals the anchor Monday, else the revision is rejected
+E01	script	clone-env	all	scripts/12-rewrite-clone-id.sh	-	5	-	-	Replace the builder id by the clone id; set per-clone identifiers
+S02	call	clone-stage	all	scripts/50-stage.sh sign-in-domain	E01	3	-	-	Register the sign-in domain of this clone; never take over another one
+S06	gap	clone-stage	variant-a	-	S02	15	G07	gaps/G07-cases.txt	Mailbox for the mail cases: no interface yet, done by hand
+S09	script	clone-stage	all	scripts/55-pre-sign-in.sh --parallel 4	S02	50	-	-	One sign-in per cast identity; a credential failure stops the step

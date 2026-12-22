@@ -1,0 +1,182 @@
+{
+  "batch": "expense-claims",
+  "cases": [
+    {
+      "key": "EC-01.1",
+      "scenario": "EC-01",
+      "area": "Expense claims",
+      "flow": "Submit claim",
+      "title": "Employee submits an expense claim against a cost centre and sees it as submitted",
+      "description": "Checks that a submitted claim waits for approval and is not in the payment list yet. Scenario EC-01.\nSource: Regression flow \"Submit claim\".",
+      "preconditions": "Expense claims are switched on for the company; the employee may book expenses on the cost centre Marketing and has no open claim",
+      "steps": "Given Maria Keller may book expenses on the cost centre \"Marketing\"\nAnd she has no open claim\nWhen she submits a claim of 84.50 for a train ticket on the cost centre \"Marketing\"\nThen her claim list shows the claim with the status \"Submitted\"\nAnd the payment list does not show the claim yet",
+      "layer": "E2E",
+      "severity": "Major",
+      "priority": "High",
+      "tested_by": ["QA"],
+      "automation": "To be automated",
+      "runner": "browser",
+      "behavior": "Positive",
+      "regression": true,
+      "tags": ["EC-01", "browser", "employee"],
+      "sources": ["P-12#1"],
+      "requirements": ["FIN-112"],
+      "tool_id": null,
+      "suite_id": null,
+      "status": "active"
+    },
+    {
+      "key": "EC-01.2",
+      "scenario": "EC-01",
+      "area": "Expense claims",
+      "flow": "Submit claim",
+      "title": "Employee submits an expense claim from the screen embedded in the mobile companion client",
+      "description": "Twin of the browser submission: checks the entry point, the sign-in hand-off and what the companion client shows afterwards. Scenario EC-01.\nSource: Regression flow \"Submit claim\".",
+      "preconditions": "Expense claims are switched on for the company; the mobile companion client is installed and signed in",
+      "steps": "Given Maria Keller may book expenses on the cost centre \"Marketing\"\nAnd she opens \"Submit claim\" from the menu of the mobile companion client\nWhen she submits a claim of 84.50 for a train ticket on the cost centre \"Marketing\" in the screen the client shows\nThen the client shows the claim with the status \"Submitted\"\nAnd the counter \"Open claims\" in the client counts it",
+      "layer": "E2E",
+      "severity": "Major",
+      "priority": "Medium",
+      "tested_by": ["QA"],
+      "automation": "To be automated",
+      "runner": "companion",
+      "behavior": "Positive",
+      "regression": true,
+      "tags": ["EC-01", "companion", "employee"],
+      "sources": ["P-12#1"],
+      "requirements": ["FIN-112"],
+      "tool_id": null,
+      "suite_id": null,
+      "status": "active"
+    },
+    {
+      "key": "EC-02.1",
+      "scenario": "EC-02",
+      "area": "Expense claims",
+      "flow": "Submit claim",
+      "title": "Employee cannot submit a claim that breaks a submission rule",
+      "description": "Checks the submission rules of the claim form. Run the steps once per example row. Scenario EC-02.\nSource: Regression flow \"Submit claim\".",
+      "preconditions": "Expense claims are switched on for the company; the employee may book expenses on Marketing but not on Research",
+      "steps": "Given Maria Keller opens a new claim on the cost centre \"<cost centre>\"\nWhen she submits it with <claim>\nThen the form shows the message \"<message>\"\nAnd her claim list shows no new claim",
+      "examples": {
+        "columns": ["cost centre", "claim", "message"],
+        "rows": [
+          ["Marketing", "an amount of 84.50 and no receipt", "Attach a receipt to submit this claim"],
+          ["Marketing", "an amount of 0.00 and a receipt", "Enter an amount greater than zero"],
+          ["Research", "an amount of 120.00 and a receipt", "You may not book expenses on this cost centre"]
+        ]
+      },
+      "layer": "E2E",
+      "severity": "Normal",
+      "priority": "Medium",
+      "tested_by": ["QA"],
+      "automation": "To be automated",
+      "runner": "browser",
+      "behavior": "Negative",
+      "regression": true,
+      "tags": ["EC-02", "browser", "employee"],
+      "sources": ["P-12#2"],
+      "requirements": ["FIN-118"],
+      "tool_id": null,
+      "suite_id": null,
+      "status": "active"
+    },
+    {
+      "key": "EC-03.1",
+      "scenario": "EC-03",
+      "area": "Expense claims",
+      "flow": "Approve claim",
+      "title": "Approver approves a submitted claim and it appears in the payment list",
+      "description": "Checks the status change and the payment list after an approval in the browser. Scenario EC-03.\nSource: Regression flow \"Approve claim\".",
+      "preconditions": "Expense claims are switched on for the company; the approver approves claims of the cost centre Marketing",
+      "steps": "Given Maria Keller has a submitted claim of 84.50 on the cost centre \"Marketing\"\nAnd Tom Becker, approver of the cost centre \"Marketing\", opens his approvals list\nWhen he approves Maria's claim\nThen the claim shows the status \"Approved\"\nAnd the payment list shows the claim with the amount \"84.50\"",
+      "layer": "E2E",
+      "severity": "Critical",
+      "priority": "Medium",
+      "tested_by": ["QA"],
+      "automation": "To be automated",
+      "runner": "browser",
+      "behavior": "Positive",
+      "regression": true,
+      "tags": ["EC-03", "browser", "approver"],
+      "sources": ["P-14#1"],
+      "requirements": ["FIN-120"],
+      "tool_id": null,
+      "suite_id": null,
+      "status": "active"
+    },
+    {
+      "key": "EC-03.2",
+      "scenario": "EC-03",
+      "area": "Expense claims",
+      "flow": "Approve claim",
+      "title": "Employee gets a push message on her phone when her claim is approved",
+      "description": "Needs a real device with push messages on, which no automation here can drive. Scenario EC-03.\nSource: Regression flow \"Approve claim\".",
+      "preconditions": "Push messages are switched on for the company; the employee uses the mobile companion client on a real device",
+      "steps": "Given Maria Keller is signed in to the mobile companion client on her phone\nAnd she has a submitted claim on the cost centre \"Marketing\"\nWhen Tom Becker approves the claim\nThen her phone shows the push message \"Your expense claim was approved\" within a minute",
+      "layer": "E2E",
+      "severity": "Normal",
+      "priority": "Medium",
+      "tested_by": ["QA"],
+      "automation": "Manual",
+      "runner": "human",
+      "behavior": "Positive",
+      "regression": true,
+      "tags": ["EC-03", "manual", "employee"],
+      "sources": ["P-14#2"],
+      "requirements": [],
+      "tool_id": null,
+      "suite_id": null,
+      "status": "active"
+    }
+  ],
+  "checks": [
+    { "scenario": "EC-01", "check": "The claim appears with the status Submitted", "cases": ["EC-01.1", "EC-01.2"] },
+    { "scenario": "EC-01", "check": "The claim is not in the payment list yet", "cases": ["EC-01.1"] },
+    { "scenario": "EC-02", "check": "The form refuses the claim with a rule message", "cases": ["EC-02.1"] },
+    { "scenario": "EC-02", "check": "No new claim is listed", "cases": ["EC-02.1"] },
+    { "scenario": "EC-03", "check": "The status becomes Approved", "cases": ["EC-03.1"] },
+    { "scenario": "EC-03", "check": "The claim appears in the payment list with its amount", "cases": ["EC-03.1"] },
+    { "scenario": "EC-03", "check": "The employee is told on her phone", "cases": ["EC-03.2"] }
+  ],
+  "legacy_rows": [
+    { "row": "P-12#1", "verdict": "CURRENT", "cases": ["EC-01.1", "EC-01.2"], "not_carried": null },
+    { "row": "P-12#2", "verdict": "OUTDATED", "cases": ["EC-02.1"], "not_carried": null },
+    {
+      "row": "P-12#3",
+      "verdict": "OBSOLETE",
+      "cases": [],
+      "not_carried": "OBSOLETE: the paper claim form was removed when claims moved online"
+    },
+    { "row": "P-12#4", "verdict": "DUPLICATE", "cases": [], "not_carried": "DUPLICATE of P-12#1" },
+    { "row": "P-12#5", "verdict": "OTHER-AREA", "cases": [], "not_carried": "OTHER SCENARIO PL-01" },
+    {
+      "row": "P-12#6",
+      "verdict": "DROPPED",
+      "cases": [],
+      "not_carried": "DROPPED: the owner deferred receipt capture by photo to a later release"
+    },
+    { "row": "P-14#1", "verdict": "CURRENT", "cases": ["EC-03.1"], "not_carried": null },
+    { "row": "P-14#2", "verdict": "UNVERIFIABLE", "cases": ["EC-03.2"], "not_carried": null }
+  ],
+  "twins": [
+    {
+      "scenario": "EC-01",
+      "behavior": "Submitting a claim on the submit claim screen",
+      "host_dependent": true,
+      "reason": "The mobile companion client opens the screen with its own sign-in and updates its counter afterwards",
+      "cases": ["EC-01.1", "EC-01.2"]
+    },
+    {
+      "scenario": "EC-02",
+      "behavior": "The submission rules on the claim form",
+      "host_dependent": false,
+      "reason": "The rules run in the screen and on the server; the companion client only frames the screen",
+      "cases": ["EC-02.1"]
+    }
+  ],
+  "not_written": [
+    { "scenario": "EC-05", "reason": "The monthly claims export is being replaced; cases follow with the new export" }
+  ],
+  "row_count_note": null
+}

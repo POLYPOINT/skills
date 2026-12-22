@@ -1,0 +1,6 @@
+# Known product reds: one line per case, tab separated. A known red stays linked to its ticket and raises nothing new.
+# pattern is optional: a regex searched (case-insensitive) in the normalised failure text "step | first error line | locator".
+# When the pattern no longer matches, the case is labelled as usual and the note says so: the known bug is not what fails now.
+# Add a line only with a ticket; remove it when the ticket is fixed and the case is green.
+case	ticket	pattern
+EC-02.1	FIN-231	attach a receipt
