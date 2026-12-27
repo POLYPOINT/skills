@@ -11,6 +11,22 @@ from tests.support import CUBE, FleetCase, pass_line, pepfleet, server, tools
 from tests.test_mcp import Answers
 
 
+class Clock:
+    """The time module in tools: a sleep notes its seconds and moves the clock on by them at once."""
+
+    time = staticmethod(time.time)
+
+    def __init__(self):
+        self.now, self.slept = 0, []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
 class PreflightTest(FleetCase):
     def setUp(self):
         super().setUp()
@@ -49,6 +65,17 @@ class PreflightTest(FleetCase):
     def starts(self):
         return self.broker.seen("POST", "/v1/donor/claims/7/preflight")
 
+    def refuse_reads(self, sha, *answers):
+        """The statuses, each with its Retry-After, that the next reads of the run answer with."""
+        self.broker.fail[("GET", f"/v1/donor/claims/7/preflight/{sha}")] = list(answers)
+
+    def timed(self, **arguments):
+        """The answer of a call that polls every 25 s, and the seconds of each of its sleeps."""
+        clock = Clock()
+        with mock.patch.object(tools, "time", clock), mock.patch.object(tools, "PREFLIGHT_POLL", 25):
+            text, failed = self.preflight(**arguments)
+        return text, failed, clock.slept
+
     def sent(self, sha):
         return f"sent {self.branch} at {sha}: the run checks that commit, not the working tree"
 
@@ -66,7 +93,7 @@ class PreflightTest(FleetCase):
         self.assertNotIn(CUBE, text)
         [start] = self.starts()
         self.assertEqual((start["query"], start["marker"], start["content_type"]),
-                         ({"base": "main"}, ["1"], "application/octet-stream"))
+                         ({"base": "main", "sha": sha}, ["1"], "application/octet-stream"))
         self.assertEqual(self.broker.preflights[0]["heads"], [[sha, self.ref]])
         self.assertEqual(self.broker.preflights[0]["prerequisites"], [self.main])
         self.assertEqual(len(self.reads(sha)), 2)
@@ -85,7 +112,7 @@ class PreflightTest(FleetCase):
         sha = self.commit("first")
         text, failed = self.preflight(timeout=30)
         self.assertFalse(failed, text)
-        self.assertEqual(self.starts()[0]["query"], {"base": "feature/planblatt"})
+        self.assertEqual(self.starts()[0]["query"], {"base": "feature/planblatt", "sha": sha})
         self.assertEqual(text.splitlines()[2], f"pass record: {pass_line(sha, 'feature/planblatt')}")
 
     def test_the_bundle_leaves_out_what_github_has_of_the_branch(self):
@@ -111,6 +138,7 @@ class PreflightTest(FleetCase):
         self.assertFalse(failed, text)
         [second] = later
         self.assertEqual(self.broker.preflights[0]["heads"], [[second, self.ref]])
+        self.assertEqual(self.starts()[0]["query"]["sha"], second)
         self.assertEqual(text.splitlines()[:2], [
             self.sent(second),
             f"#7: the pre-flight of {second} on main passed at {self.broker.runs[second]['finished_at']}"])
@@ -175,6 +203,65 @@ class PreflightTest(FleetCase):
         self.assertEqual(text.splitlines()[2], f"pass record: {pass_line(sha, 'main')}")
         self.assertEqual(len(self.reads(sha)), 6)
 
+    def test_a_read_refused_with_a_wait_is_read_again_after_it_and_not_before_the_poll(self):
+        """A read whose wait ends by the deadline comes at the deadline at the latest, as any other."""
+        sha = self.commit("first")
+        for wait, timeout, slept in (("120", 300, [25, 120]), ("275", 300, [25, 275]), ("10", 300, [25, 25]),
+                                     ("3", 30, [25, 5])):
+            with self.subTest(wait=wait, timeout=timeout):
+                self.broker.runs.clear()
+                self.broker.requests.clear()
+                self.refuse_reads(sha, (503, wait))
+                text, failed, sleeps = self.timed(timeout=timeout)
+                self.assertFalse(failed, text)
+                self.assertEqual(text.splitlines()[2], f"pass record: {pass_line(sha, 'main')}")
+                self.assertEqual((sleeps, len(self.reads(sha))), (slept, 2))
+
+    def test_a_refused_wait_holds_for_the_next_read_alone(self):
+        sha = self.commit("first")
+        self.broker.run_states = ["running", "passed"]
+        self.refuse_reads(sha, (503, "120"))
+        text, failed, slept = self.timed(timeout=300)
+        self.assertFalse(failed, text)
+        self.assertEqual(slept, [25, 120, 25])
+
+    def test_a_read_refused_with_a_wait_past_the_deadline_ends_the_call_and_names_the_wait(self):
+        sha = self.commit("first")
+        for wait, timeout in ((600, 300), (6, 30), (10, 25)):
+            with self.subTest(wait=wait, timeout=timeout):
+                self.broker.runs.clear()
+                self.broker.requests.clear()
+                self.refuse_reads(sha, (503, str(wait)))
+                text, failed, slept = self.timed(timeout=timeout)
+                self.assertFalse(failed, text)
+                self.assertEqual(text.splitlines(), [
+                    self.sent(sha),
+                    f"#7: the pre-flight of {sha} on main was running when the broker last showed it; it started at "
+                    f"{self.broker.runs[sha]['started_at']}. The broker asks for a wait of {wait} s before the next "
+                    f"read, which ends after this call's timeout of {timeout} s. After that wait, fleet_preflight with "
+                    f"sha {sha} reads it again and waits up to its timeout; a run may take 90 minutes",
+                    "the last read got no answer: the server answered HTTP 503 this time (HTTP 503)"])
+                self.assertEqual((slept, len(self.reads(sha))), ([25], 1))
+
+    def test_the_first_read_of_a_commit_refused_with_a_wait_is_read_again_after_it(self):
+        sha = self.commit("first")
+        self.preflight(timeout=30)
+        self.refuse_reads(sha, (503, "120"))
+        text, failed, slept = self.timed(sha=sha, timeout=300)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.splitlines()[1], f"pass record: {pass_line(sha, 'main')}")
+        self.assertEqual(slept, [120])
+
+    def test_the_first_read_of_a_commit_refused_with_a_wait_past_the_deadline_names_the_wait(self):
+        sha = self.commit("first")
+        self.preflight(timeout=30)
+        self.refuse_reads(sha, (503, "600"))
+        text, failed, slept = self.timed(sha=sha, timeout=300)
+        self.assertEqual((text, failed), (f"the broker shows no pre-flight of {sha} for #7: the server answered HTTP "
+                                          f"503 this time (HTTP 503). Wait 600 s, then fleet_preflight with sha {sha} "
+                                          "reads it", True))
+        self.assertEqual(slept, [])
+
     def test_a_read_of_a_commit_the_broker_holds_no_run_of_says_to_start_one(self):
         sha = "ab" * 20
         text, failed = self.preflight(sha=sha)
@@ -210,6 +297,15 @@ class PreflightTest(FleetCase):
         text, failed = self.preflight()
         self.assertEqual((text, failed), (f"the broker started no pre-flight of {sha}: no machine is free; try again "
                                           "later (HTTP 503)", True))
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_a_start_refused_with_a_wait_names_it_and_is_sent_once(self):
+        sha = self.commit("first")
+        self.broker.fail[("POST", "/v1/donor/claims/7/preflight")] = [(503, "120")]
+        text, failed = self.preflight()
+        self.assertEqual((text, failed), (f"the broker started no pre-flight of {sha}: the server answered HTTP 503 "
+                                          "this time (HTTP 503). Wait 120 s, then start it again with "
+                                          "fleet_preflight", True))
         self.assertEqual(len(self.starts()), 1)
 
     def test_a_call_outside_a_claims_worktree_is_refused_and_sends_nothing(self):

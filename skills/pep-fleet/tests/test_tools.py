@@ -1251,6 +1251,14 @@ class TakeTaskTest(FleetCase):
         self.assertTrue(text.startswith(f"claimed #7: {self.broker.titles[7]} (https://example.com/issues/7)\n"), text)
         self.assertEqual(pepfleet.read_claim(7)["branch"], "7-pep-a-tidy-up-of-the-dienste-popup-which")
 
+    def test_a_title_read_github_asks_to_wait_for_is_not_asked_again_and_keeps_the_claim(self):
+        self.broker.fail[("GET", "/repos/acme/vinculum/issues/7")] = [(503, "600")]
+        text, failed = self.take(issue=7)
+        self.assertFalse(failed, text)
+        self.assertEqual(len(self.broker.seen("GET", "/repos/acme/vinculum/issues/7")), 1)
+        self.assertIn("title: not read (GitHub answered HTTP 503 for #7)", text)
+        self.assertEqual(pepfleet.read_claim(7)["branch"], "7-task")
+
     def test_a_title_read_github_refuses_is_not_asked_again_and_keeps_the_claim(self):
         del self.broker.titles[7]
         text, failed = self.take(issue=7)

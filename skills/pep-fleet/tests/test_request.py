@@ -22,8 +22,31 @@ class RetryTest(FleetCase):
         self.broker.fail[WHOAMI] = [503, 503, 503, 503]
         with self.assertRaises(pepfleet.BrokerError) as raised:
             pepfleet.request(*WHOAMI)
-        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual((raised.exception.status, raised.exception.retry_after), (503, None))
         self.assertEqual(len(self.broker.seen(*WHOAMI)), 4)
+
+    def test_an_answer_that_names_a_wait_is_not_asked_again_and_its_error_holds_the_seconds(self):
+        take, release = ("POST", "/v1/donor/claims/7"), ("DELETE", "/v1/donor/claims/7")
+        for route, answers in ((WHOAMI, [(503, "600")]), (WHOAMI, [502, (504, "600")]), (WHOAMI, [(429, "600")]),
+                               (take, [(503, "600")]), (release, [(503, "600")])):
+            with self.subTest(route=route, answers=answers):
+                self.broker.requests.clear()
+                self.broker.fail[route] = list(answers)
+                with self.assertRaises(pepfleet.BrokerError) as raised:
+                    pepfleet.request(*route, retry=True)
+                self.assertEqual(raised.exception.retry_after, 600)
+                self.assertEqual(len(self.broker.seen(*route)), len(answers))
+
+    def test_a_retry_after_that_names_no_seconds_to_wait_leaves_the_retries_as_they_are(self):
+        for value, read in (("", None), ("-5", None), ("1.5", None), ("soon", None), ("1234567", None),
+                            ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("0", 0)):
+            with self.subTest(value=value):
+                self.broker.requests.clear()
+                self.broker.fail[WHOAMI] = [(503, value)] * 4
+                with self.assertRaises(pepfleet.BrokerError) as raised:
+                    pepfleet.request(*WHOAMI)
+                self.assertEqual(raised.exception.retry_after, read)
+                self.assertEqual(len(self.broker.seen(*WHOAMI)), 4)
 
     def test_no_4xx_and_no_500_is_asked_again(self):
         for status in (400, 403, 404, 409, 429, 500):
