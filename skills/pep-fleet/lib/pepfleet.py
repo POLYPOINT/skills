@@ -439,7 +439,14 @@ def http(method: str, url: str, body: bytes | None = None, headers=None, timeout
             broke = error
         try:
             response = connection.getresponse()
-            return response.status, response.read(), retry_after_seconds(response.headers)
+            retry_after = retry_after_seconds(response.headers)
+            try:
+                raw = response.read()
+            except (OSError, httpclient.HTTPException):
+                if not retry_after or 200 <= response.status < 300:
+                    raise
+                raw = b""  # a refusal cut off after its headers has named its wait
+            return response.status, raw, retry_after
         except (ConnectionError, httpclient.HTTPException) as error:
             raise Dropped(str(broke or error)) from None
     finally:
