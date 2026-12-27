@@ -403,9 +403,9 @@ def tagged_peers(status: dict, tag: str) -> list:
     return found
 
 
-def retry_after(headers) -> int | None:
-    """The whole seconds an answer's Retry-After names; None without one or for any other value, as an HTTP date."""
-    value = (headers.get("Retry-After") or "").strip()
+def retry_after_seconds(headers) -> int | None:
+    """The whole seconds an answer's Retry-After names; None without one or for any other value, such as a date."""
+    value = headers.get("Retry-After", "").strip()
     return int(value) if re.fullmatch(r"[0-9]{1,6}", value) else None
 
 
@@ -417,10 +417,10 @@ def http(method: str, url: str, body: bytes | None = None, headers=None, timeout
         request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
         try:
             with urllib.request.build_opener().open(request, timeout=timeout) as response:
-                return response.status, response.read(), retry_after(response.headers)
+                return response.status, response.read(), retry_after_seconds(response.headers)
         except urllib.error.HTTPError as error:
             with error:
-                return error.code, error.read(), retry_after(error.headers)
+                return error.code, error.read(), retry_after_seconds(error.headers)
     parts = urllib.parse.urlsplit(url)
     kind = httpclient.HTTPSConnection if parts.scheme == "https" else httpclient.HTTPConnection
     connection = kind(parts.hostname, parts.port, timeout=timeout)
@@ -439,7 +439,7 @@ def http(method: str, url: str, body: bytes | None = None, headers=None, timeout
             broke = error
         try:
             response = connection.getresponse()
-            return response.status, response.read(), retry_after(response.headers)
+            return response.status, response.read(), retry_after_seconds(response.headers)
         except (ConnectionError, httpclient.HTTPException) as error:
             raise Dropped(str(broke or error)) from None
     finally:
@@ -521,15 +521,15 @@ def resend(send, statuses: list | None = None, retry: bool = True) -> tuple:
     up to three times, after the waits of RETRY_WAITS; an answer that names a wait of its own is returned at once.
     statuses, a list, gets the status of each answer. An exception of send() ends it."""
     statuses = [] if statuses is None else statuses
-    status, raw, asked = send()
+    status, raw, retry_after = send()
     statuses.append(status)
     for wait in RETRY_WAITS if retry else ():
-        if status not in RETRY_STATUSES or asked:
+        if status not in RETRY_STATUSES or retry_after:
             break
         time.sleep(wait)
-        status, raw, asked = send()
+        status, raw, retry_after = send()
         statuses.append(status)
-    return status, raw, asked
+    return status, raw, retry_after
 
 
 def request(method: str, path: str, query=None, body: bytes | None = None, content_type: str | None = None,
@@ -537,7 +537,7 @@ def request(method: str, path: str, query=None, body: bytes | None = None, conte
     """The broker's JSON answer to a donor route. BrokerError for an answer outside 2xx, FleetError when no broker
     answers. A URL from an earlier search that no longer connects is searched for once more.
 
-    With retry, a 502, 503 or 504 answer without a Retry-After is asked again up to three times (resend); no 4xx is.
+    With retry, a 502, 503 or 504 answer that names no wait is asked again up to three times (resend); no 4xx is.
     retry is true for a GET unless the caller says otherwise. A POST, PUT or DELETE opts in only where the broker makes
     the route idempotent, as it does a claim's take and its release. statuses, a list, gets the status of each
     answer."""
@@ -562,12 +562,12 @@ def request(method: str, path: str, query=None, body: bytes | None = None, conte
             except OSError as error:
                 raise FleetError(f"the broker at {base} did not answer in time: {error}") from None
 
-    status, raw, asked = resend(send, statuses, method == "GET" if retry is None else retry)
+    status, raw, retry_after = resend(send, statuses, method == "GET" if retry is None else retry)
     answer = json_or_none(raw)
     if not 200 <= status < 300:
         if isinstance(answer, dict) and isinstance(answer.get("error"), str):
-            raise BrokerError(status, answer["error"], asked)
-        raise BrokerError(status, raw[:200].decode("utf-8", "replace").strip() or "no error text", asked)
+            raise BrokerError(status, answer["error"], retry_after)
+        raise BrokerError(status, raw[:200].decode("utf-8", "replace").strip() or "no error text", retry_after)
     return answer if isinstance(answer, dict) else {}
 
 

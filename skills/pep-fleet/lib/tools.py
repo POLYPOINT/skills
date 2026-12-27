@@ -1257,8 +1257,8 @@ class Fleet:
     def preflight(self, sha: str | None, timeout: int | None) -> tuple:
         """Without sha, send the branch HEAD is on, the claim's or tooling/<n>, which starts the broker's run of its
         tip or gets the run it holds of that commit; with sha, read the run of that commit. Then read the run again
-        until it ends, the timeout passes or the broker asks for a wait that ends after it. The claim's worktree is the
-        MCP server's directory. Runs beside the other tools, as fleet_wait does."""
+        until it ends or the timeout passes, or would in a wait the broker names. The claim's worktree is the MCP
+        server's directory. Runs beside the other tools, as fleet_wait does."""
         seconds, lines = _bounded(timeout)
         deadline = time.monotonic() + seconds
         try:
@@ -1280,19 +1280,22 @@ class Fleet:
             record = first_read(issue, sha, deadline)
         # The broker keeps one record per commit, so a start on another base replaces the run asked for.
         base = base or record.get("base")
-        unread, asked = None, 0  # asked: the seconds the broker's last refusal says to wait
+        unread, retry_after = None, 0
         while record.get("state") == "running" and record.get("base") == base:
             left = deadline - time.monotonic()
-            if left <= 0 or asked > left:
+            if left <= 0 or retry_after > left:
                 break
-            time.sleep(max(asked, min(PREFLIGHT_POLL, left)))
+            time.sleep(max(retry_after, min(PREFLIGHT_POLL, left)))
+            # A broker that does not answer, or answers 502 to 504, is read again.
             try:
-                record, unread, asked = read_preflight(issue, sha), None, 0
-            except FleetError as error:  # a broker that does not answer, or answers 502 to 504, is read again
-                if isinstance(error, BrokerError) and error.status not in pepfleet.RETRY_STATUSES:
+                record, unread, retry_after = read_preflight(issue, sha), None, 0
+            except BrokerError as error:
+                if error.status not in pepfleet.RETRY_STATUSES:
                     raise FleetError(f"the broker shows no pre-flight of {sha} for #{issue}: {error}") from None
-                unread, asked = str(error), getattr(error, "retry_after", None) or 0
-        text, failed = preflight_answer(issue, sha, base, record, seconds, unread, asked)
+                unread, retry_after = str(error), error.retry_after or 0
+            except FleetError as error:
+                unread, retry_after = str(error), 0
+        text, failed = preflight_answer(issue, sha, base, record, seconds, unread, retry_after)
         return "\n".join([*lines, *text]), failed
 
     def _start_preflight(self, directory: str, issue: int, ref: str, sha: str, base: str | None) -> tuple:
@@ -1448,8 +1451,7 @@ def read_preflight(issue: int, sha: str) -> dict:
 
 
 def first_read(issue: int, sha: str, deadline: float) -> dict:
-    """The record of the run a call's sha names. A refusal that asks for a wait is read again after it, where the wait
-    ends by the deadline."""
+    """The record of the run a call's sha names, read again after a wait the broker names that ends by the deadline."""
     while True:
         try:
             return read_preflight(issue, sha)
@@ -1457,17 +1459,18 @@ def first_read(issue: int, sha: str, deadline: float) -> dict:
             if error.status == 404:
                 raise FleetError(f"the broker holds no pre-flight of {sha} for #{issue}: start one with "
                                  "fleet_preflight without sha, with HEAD at that commit") from None
-            asked = error.retry_after if error.status in pepfleet.RETRY_STATUSES else None
-            if not asked or asked > deadline - time.monotonic():
-                then = f". Wait {asked} s, then fleet_preflight with sha {sha} reads it" if asked else ""
-                raise FleetError(f"the broker shows no pre-flight of {sha} for #{issue}: {error}{then}") from None
-        time.sleep(asked)
+            wait = error.retry_after if error.status in pepfleet.RETRY_STATUSES else None
+            if wait and wait <= deadline - time.monotonic():
+                time.sleep(wait)
+                continue
+            then = f". Wait {wait} s, then fleet_preflight with sha {sha} reads it" if wait else ""
+            raise FleetError(f"the broker shows no pre-flight of {sha} for #{issue}: {error}{then}") from None
 
 
 def preflight_answer(issue: int, sha: str, base: str | None, record: dict, seconds: int, unread: str | None,
-                     asked: int) -> tuple:
+                     retry_after: int) -> tuple:
     """(lines, failed) of fleet_preflight's answer on the broker's record of a run. The record's cube, the machine the
-    run ran on, stays out. asked is the wait in seconds that a refused last read named, 0 for none."""
+    run ran on, stays out. retry_after is the wait in seconds a refused last read named, 0 for none."""
     state, on, again = record.get("state"), record.get("base"), f"fleet_preflight with sha {sha}"
     head = f"#{issue}: the pre-flight of {sha} on {on}"
     finished = f" at {record['finished_at']}" if isinstance(record.get("finished_at"), str) else ""
@@ -1479,10 +1482,9 @@ def preflight_answer(issue: int, sha: str, base: str | None, record: dict, secon
     if state == "running":
         started = f"it started at {record.get('started_at')}"
         then = f"{again} reads it again and waits up to its timeout; a run may take 90 minutes"
-        if asked:
-            lines = [f"{head} was running when the broker last showed it; {started}. The broker asks for a wait of "
-                     f"{asked} s before the next read, which ends after this call's timeout of {seconds} s. After that "
-                     f"wait, {then}"]
+        if retry_after:
+            lines = [f"{head} was running when the broker last showed it; {started}. The wait the broker asks for ends "
+                     f"after this call's timeout of {seconds} s. Wait {retry_after} s, then {then}"]
         else:
             lines = [f"{head} still runs after a wait of {seconds} s; {started}. {then}"]
         return lines + ([f"the last read got no answer: {unread}"] if unread else []), False

@@ -14,8 +14,6 @@ from tests.test_mcp import Answers
 class Clock:
     """The time module in tools: a sleep notes its seconds and moves the clock on by them at once."""
 
-    time = staticmethod(time.time)
-
     def __init__(self):
         self.now, self.slept = 0, []
 
@@ -66,7 +64,7 @@ class PreflightTest(FleetCase):
         return self.broker.seen("POST", "/v1/donor/claims/7/preflight")
 
     def refuse_reads(self, sha, *answers):
-        """The statuses, each with its Retry-After, that the next reads of the run answer with."""
+        """The failures the next reads of the run answer with, as FakeBroker.fail takes them."""
         self.broker.fail[("GET", f"/v1/donor/claims/7/preflight/{sha}")] = list(answers)
 
     def timed(self, **arguments):
@@ -197,7 +195,7 @@ class PreflightTest(FleetCase):
     def test_a_read_the_broker_does_not_answer_is_read_again(self):
         sha = self.commit("first")
         self.broker.run_states = ["running", "passed"]
-        self.broker.fail[("GET", f"/v1/donor/claims/7/preflight/{sha}")] = [503] * 4
+        self.refuse_reads(sha, 503, 503, 503, 503)
         text, failed = self.preflight(timeout=30)
         self.assertFalse(failed, text)
         self.assertEqual(text.splitlines()[2], f"pass record: {pass_line(sha, 'main')}")
@@ -237,9 +235,9 @@ class PreflightTest(FleetCase):
                 self.assertEqual(text.splitlines(), [
                     self.sent(sha),
                     f"#7: the pre-flight of {sha} on main was running when the broker last showed it; it started at "
-                    f"{self.broker.runs[sha]['started_at']}. The broker asks for a wait of {wait} s before the next "
-                    f"read, which ends after this call's timeout of {timeout} s. After that wait, fleet_preflight with "
-                    f"sha {sha} reads it again and waits up to its timeout; a run may take 90 minutes",
+                    f"{self.broker.runs[sha]['started_at']}. The wait the broker asks for ends after this call's "
+                    f"timeout of {timeout} s. Wait {wait} s, then fleet_preflight with sha {sha} reads it again and "
+                    "waits up to its timeout; a run may take 90 minutes",
                     "the last read got no answer: the server answered HTTP 503 this time (HTTP 503)"])
                 self.assertEqual((slept, len(self.reads(sha))), ([25], 1))
 

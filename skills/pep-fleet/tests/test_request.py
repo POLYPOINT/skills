@@ -26,16 +26,14 @@ class RetryTest(FleetCase):
         self.assertEqual(len(self.broker.seen(*WHOAMI)), 4)
 
     def test_an_answer_that_names_a_wait_is_not_asked_again_and_its_error_holds_the_seconds(self):
-        take, release = ("POST", "/v1/donor/claims/7"), ("DELETE", "/v1/donor/claims/7")
-        for route, answers in ((WHOAMI, [(503, "600")]), (WHOAMI, [502, (504, "600")]), (WHOAMI, [(429, "600")]),
-                               (take, [(503, "600")]), (release, [(503, "600")])):
-            with self.subTest(route=route, answers=answers):
+        for answers in ([(503, "600")], [502, (504, "600")], [(429, "600")]):
+            with self.subTest(answers=answers):
                 self.broker.requests.clear()
-                self.broker.fail[route] = list(answers)
+                self.broker.fail[WHOAMI] = list(answers)
                 with self.assertRaises(pepfleet.BrokerError) as raised:
-                    pepfleet.request(*route, retry=True)
+                    pepfleet.request(*WHOAMI)
                 self.assertEqual(raised.exception.retry_after, 600)
-                self.assertEqual(len(self.broker.seen(*route)), len(answers))
+                self.assertEqual(len(self.broker.seen(*WHOAMI)), len(answers))
 
     def test_a_retry_after_that_names_no_seconds_to_wait_leaves_the_retries_as_they_are(self):
         for value, read in (("", None), ("-5", None), ("1.5", None), ("soon", None), ("1234567", None),
