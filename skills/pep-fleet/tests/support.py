@@ -361,11 +361,12 @@ class FakeBroker:
     broker's does. max_bundle refuses a larger push as lend-broker does, with its answer and then a reset
     connection; drop_push closes a push's connection without an answer. A donor route refuses a request without the
     donor marker, as lend-broker does. fail gives a route the statuses its next requests answer with, one each,
-    before it answers as itself again; with land, each of those requests acts before its failure answer. A kind=ado
-    token comes for a live claim's issue, as from lend-broker; with ado False, as from a broker without Azure DevOps
-    tokens, only kind=github does. A push and a pre-flight's start take a bundle of one ref, the claim's branch or
-    its tooling/<n>, as the broker's bundleHead does. Each read of a run moves it on to the next of run_states, the
-    last one held; a failed run's or an error's record holds run_tail."""
+    before it answers as itself again, a (status, value) with that value as its Retry-After; with land, each of those
+    requests acts before its failure answer. A kind=ado token comes for a live claim's issue, as from lend-broker; with
+    ado False, as from a broker without Azure DevOps tokens, only kind=github does. A push and a pre-flight's start
+    take a bundle of one ref, the claim's branch or its tooling/<n>, as the broker's bundleHead does. Each read of a
+    run moves it on to the next of run_states, the last one held; a failed run's or an error's record holds
+    run_tail."""
 
     RELEASED = "#{n}: released. A fleet host takes the task over from its checkpoint"
     NO_REF = "#{n}: there is no claim ref, nothing to release"
@@ -396,7 +397,7 @@ class FakeBroker:
         self.reports = []  # (issue, body) of each usage report taken
         self.hold = {}  # (method, path) -> an Event the answer waits for
         self.refuse = {}
-        self.fail = {}  # (method, path) -> a list of the statuses its next answers take
+        self.fail = {}  # (method, path) -> a list of the statuses, or (status, Retry-After), its next answers take
         self.land = False
         self.pushes = []
         self.max_bundle = None
@@ -465,20 +466,23 @@ class FakeBroker:
         with self.lock:
             failing = self.fail.get((method, parsed.path))
             failure = failing.pop(0) if failing else None
+        failure, wait = failure if isinstance(failure, tuple) else (failure, None)
         if failure is None or self.land:
             status, answer = self.route(method, parsed.path, query, body, entry["content_type"] or "")
         if failure is not None:
             status, answer = failure, {"error": f"the server answered HTTP {failure} this time"}
-        self.answer(handler, status, answer)
+        self.answer(handler, status, answer, wait=wait)
 
     @staticmethod
-    def answer(handler, status: int, answer: dict, close: bool = False) -> None:
+    def answer(handler, status: int, answer: dict, close: bool = False, wait: str | None = None) -> None:
         data = json.dumps(answer).encode()
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
         handler.send_header("Content-Length", str(len(data)))
         if close:
             handler.send_header("Connection", "close")
+        if wait is not None:
+            handler.send_header("Retry-After", wait)
         handler.end_headers()
         handler.wfile.write(data)
 

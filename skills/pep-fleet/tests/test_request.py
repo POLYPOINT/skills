@@ -1,5 +1,7 @@
 """pepfleet.request against the fake broker: which answers it asks again for, and how often."""
 
+import socket
+import threading
 import unittest
 from unittest import mock
 
@@ -22,8 +24,48 @@ class RetryTest(FleetCase):
         self.broker.fail[WHOAMI] = [503, 503, 503, 503]
         with self.assertRaises(pepfleet.BrokerError) as raised:
             pepfleet.request(*WHOAMI)
-        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual((raised.exception.status, raised.exception.retry_after), (503, None))
         self.assertEqual(len(self.broker.seen(*WHOAMI)), 4)
+
+    def test_an_answer_that_names_a_wait_is_not_asked_again_and_its_error_holds_the_seconds(self):
+        for answers in ([(503, "600")], [502, (504, "600")], [(429, "600")]):
+            with self.subTest(answers=answers):
+                self.broker.requests.clear()
+                self.broker.fail[WHOAMI] = list(answers)
+                with self.assertRaises(pepfleet.BrokerError) as raised:
+                    pepfleet.request(*WHOAMI)
+                self.assertEqual(raised.exception.retry_after, 600)
+                self.assertEqual(len(self.broker.seen(*WHOAMI)), len(answers))
+
+    def test_a_retry_after_that_names_no_seconds_to_wait_leaves_the_retries_as_they_are(self):
+        for value, read in (("", None), ("-5", None), ("1.5", None), ("soon", None), ("1234567", None),
+                            ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("0", 0)):
+            with self.subTest(value=value):
+                self.broker.requests.clear()
+                self.broker.fail[WHOAMI] = [(503, value)] * 4
+                with self.assertRaises(pepfleet.BrokerError) as raised:
+                    pepfleet.request(*WHOAMI)
+                self.assertEqual(raised.exception.retry_after, read)
+                self.assertEqual(len(self.broker.seen(*WHOAMI)), 4)
+
+    def test_a_refusal_cut_off_in_its_body_keeps_the_wait_it_named(self):
+        def answer(listener):
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\n"
+                                   b"Content-Length: 100\r\n\r\n{\"error\": \"no")
+
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            server = threading.Thread(target=answer, args=(listener,))
+            server.start()
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            with mock.patch.object(pepfleet, "broker_url", return_value=url), \
+                    self.assertRaises(pepfleet.BrokerError) as raised:
+                pepfleet.request(*WHOAMI)
+            server.join()
+        self.assertEqual((raised.exception.status, raised.exception.retry_after), (503, 600))
 
     def test_no_4xx_and_no_500_is_asked_again(self):
         for status in (400, 403, 404, 409, 429, 500):
